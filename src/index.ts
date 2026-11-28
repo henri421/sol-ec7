@@ -5,3 +5,4 @@ export * from './terrain';
 export * from './portance';
 export * from './tassement';
 export * from './stabilite';
+export * from './poussee';

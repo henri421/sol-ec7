@@ -19,13 +19,20 @@ l'importent.
   de l'EN 1997-1:2004 et annexe B.4 de l'EN 1997-3:2025.
 - **Tassement** (`tassement.ts`) : méthode élastique, surcontraintes au centre et au coin d'un
   rectangle, couches œdométriques (surconsolidé, normalement consolidé, franchissement de σ'p).
+- **Poussée et butée** (`poussee.ts`), moteur commun des murs, parois et massifs renforcés :
+  coefficients de Rankine (terre-plein horizontal ou incliné), de Coulomb (parement et terre-plein
+  inclinés, frottement δ), de l'annexe D de l'EN 1997-3:2025 (annexe C de l'EN 1997-1:2004),
+  non drainé (D.9) et au repos (OCR, talus) ; diagramme sur un écran vertical (couches, nappe,
+  surcharge, cohésion et fissure de traction, résultantes et points d'application) ; coins d'essai
+  façon Culmann (terre-plein quelconque, charges linéiques et en bande, cohésion, adhérence,
+  répartition le long du parement) ; charges en bande sur un écran (Boussinesq, coin).
 
 Unités : m, kN, kPa, kN/m³ ; angles en radians.
 
 ## Utilisation
 
 ```json
-"devDependencies": { "sol-ec7": "github:henri421/sol-ec7#v0.2.0" }
+"devDependencies": { "sol-ec7": "github:henri421/sol-ec7#v0.5.0" }
 ```
 
 ```ts
