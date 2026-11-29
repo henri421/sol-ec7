@@ -620,16 +620,62 @@ export function rechercherCercleCritique(
       }
     }
   }
-  if (candidats.length === 0) return null;
+  // 1 bis. Cercles a l'echelle de la pente elle-meme, seulement si les rayons de la grille sont
+  // espaces de plus du quart de la hauteur du profil (cote limite profonde, longs plateaux) : le
+  // cercle de pied etait alors manque. Rayons passant par chaque sommet du profil (cercles de pied et
+  // de crete), pour les centres de la grille et pour des centres serres autour de la partie non
+  // horizontale du profil. Ailleurs la recherche reste celle d'origine.
+  const echelle: { c: Cercle; F: number }[] = [];
+  const essayer = (c: Cercle): void => {
+    const r = evaluer(c);
+    if (r) echelle.push({ c, F: r.F });
+  };
+  const parSommets = (xc: number, yc: number): void => {
+    for (const p of profil) {
+      const R = Math.hypot(p.x - xc, p.y - yc);
+      if (yc - R < yHaut - EPS) essayer({ xc, yc, R });
+    }
+  };
+  const grossiere = (yHaut - coteLimite) / nr > 0.25 * (yHaut - yBas);
+  for (let i = 0; i <= nx && grossiere; i++) {
+    const xc = xMin + ((xMax - xMin) * i) / nx;
+    for (let j = 0; j <= ny; j++) parSommets(xc, yHaut + 0.2 * H + (2.8 * H * j) / ny);
+  }
+  let xa = Infinity;
+  let xb = -Infinity;
+  for (let i = 1; i < profil.length; i++) {
+    if (Math.abs(profil[i].y - profil[i - 1].y) > EPS) {
+      xa = Math.min(xa, profil[i - 1].x);
+      xb = Math.max(xb, profil[i].x);
+    }
+  }
+  if (grossiere && xa <= xb) {
+    const Hp = yHaut - yBas;
+    const n2 = 10;
+    for (let i = 0; i <= n2; i++) {
+      const xc = xa - Hp + ((xb - xa + 2 * Hp) * i) / n2;
+      for (const f of [0.1, 0.4, 0.8, 1.5]) {
+        const yc = yHaut + f * Hp;
+        parSommets(xc, yc);
+        const rMin = yc - yHaut + 0.05 * Hp;
+        const rMax = Math.min(yc - coteLimite, yc - yBas + 2 * Hp);
+        for (let k = 0; k <= nr && rMax > rMin; k++) essayer({ xc, yc, R: rMin + ((rMax - rMin) * k) / nr });
+      }
+    }
+  }
+  if (candidats.length + echelle.length === 0) return null;
   candidats.sort((a, b) => a.F - b.F);
+  echelle.sort((a, b) => a.F - b.F);
 
-  // 2. Raffinement par motifs depuis les trois meilleurs.
+  // 2. Raffinement par motifs depuis les meilleurs cercles.
   const pasInitial = Math.max((xMax - xMin) / nx, H / 4);
   const directions = [
     [1, 0, 0], [-1, 0, 0], [0, 1, 0], [0, -1, 0], [0, 0, 1], [0, 0, -1], [0, 1, 1], [0, -1, -1],
   ];
-  let meilleur = candidats[0];
-  for (const depart of candidats.slice(0, 3)) {
+  // Departs : les trois meilleurs de chaque famille, pour que l'une ne masque pas l'autre.
+  const departs = [...candidats.slice(0, 3), ...echelle.slice(0, 3)];
+  let meilleur = departs.reduce((a, v) => (v.F < a.F ? v : a));
+  for (const depart of departs) {
     let courant = depart;
     let pas = pasInitial;
     let coups = 0;

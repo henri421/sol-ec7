@@ -150,7 +150,12 @@ describe('T1 : forces des armatures (annexe F.3.1)', () => {
     const avec = rechercherCercleCritique(mur({ zones: [ZONE], renforts: renforts(1, 1, 1) }));
     expect(sans).not.toBeNull();
     expect(avec).not.toBeNull();
-    expect(avec!.resultat.F).toBeGreaterThanOrEqual(sans!.resultat.F - 1e-9);
+    // La recherche est heuristique : les deux recherches peuvent s'arreter a des points voisins d'une
+    // meme vallee. Proprietes exactes : sur le cercle rendu avec armatures, le F sans armatures n'est
+    // pas plus grand ; et les deux recherches concordent a 1 % pres.
+    const sansSurAvec = analyserCercle(mur({ zones: [ZONE] }), avec!.cercle);
+    expect(sansSurAvec.valide && sansSurAvec.F).toBeLessThanOrEqual(avec!.resultat.F + 1e-9);
+    expect(Math.abs(avec!.resultat.F - sans!.resultat.F) / sans!.resultat.F).toBeLessThan(0.01);
     const refait = analyserCercle(mur({ zones: [ZONE], renforts: renforts(1, 1, 1) }), avec!.cercle);
     expect(refait.valide && refait.F).toBeCloseTo(avec!.resultat.F, 10);
   });
