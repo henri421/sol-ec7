@@ -30,6 +30,7 @@ l'importent.
   zones de massif renforcé, lits d'armatures horizontaux et, en option (`regions`), matériaux en
   polygones (limites inclinées, lentilles) prioritaires sur les zones et les couches horizontales.
   Option `methode` : `'spencer'` ou `'morgenstern-price'` (`fonction` : `'constante'` ou `'demi-sinus'`) en équilibre limite général (Fredlund et Krahn 1977), forces et moments, armatures comprises ; sans `methode`, Bishop inchangé.
+  Option `renfortsGeneraux` : renforts inclinés (géosynthétique, clou, tirant) avec rupture, arrachement de part et d'autre de la surface, résistance en tête et longueur libre ; force retenue et élément qui gouverne rendus par renfort (`renfortsGeneraux` du résultat), dans Bishop comme dans Spencer et Morgenstern-Price.
 
 Unités : m, kN, kPa, kN/m³ ; angles en radians.
 

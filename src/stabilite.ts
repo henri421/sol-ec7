@@ -84,6 +84,42 @@ export interface Renfort {
   rpo: number;
 }
 
+export type TypeRenfort = 'geosynthetique' | 'clou' | 'tirant';
+
+/**
+ * Renfort general : tete (x0 ; y0), longueur L le long de l'axe, inclinaison sous l'horizontale
+ * (degres, positive vers le bas), dirigee vers l'interieur du massif (sens +1 : x croissants).
+ * Valeurs de calcul, kN par metre de largeur. Compte seulement quand le glissement se fait vers
+ * le parement, c'est-a-dire quand le sens du renfort est celui du glissement.
+ */
+export interface RenfortGeneral {
+  type: TypeRenfort;
+  x0: number;
+  y0: number;
+  L: number;
+  inclinaison: number;
+  sens: 1 | -1;
+  /** Rupture en traction (kN/m). */
+  Rt: number;
+  /** Arrachement par metre de longueur ancree (kN/m par m). */
+  rpo: number;
+  /** Tirant : longueur libre, non comptee a l'arrachement (m), defaut 0. */
+  longueurLibre?: number;
+  /** Resistance en tete (kN/m), defaut Infinity. */
+  Rtete?: number;
+}
+
+export type GouverneRenfort = 'rupture' | 'arrachement-stable' | 'arrachement-tete';
+
+export interface ForceRenfortGeneral {
+  /** Indice dans renfortsGeneraux. */
+  indice: number;
+  xCoupe: number;
+  yCoupe: number;
+  T: number;
+  gouverne: GouverneRenfort;
+}
+
 /** Methode d'equilibre limite sur cercles. Bishop simplifie par defaut (chemin historique). */
 export type MethodeStabilite = 'bishop' | 'spencer' | 'morgenstern-price';
 /** Fonction f(x) des forces inter-tranches X = lambda f(x) E (Morgenstern et Price, 1965). */
@@ -108,6 +144,8 @@ export interface DonneesBishop {
   regions?: RegionMateriau[];
   /** Lits d'armatures ; absent ou vide : aucune force. */
   renforts?: Renfort[];
+  /** Renforts generaux (inclines, clous, tirants) ; absent ou vide : aucune force. */
+  renfortsGeneraux?: RenfortGeneral[];
   /** Methode ; absent ou 'bishop' : Bishop simplifie, chemin et nombres inchanges. */
   methode?: MethodeStabilite;
   /** Morgenstern-Price seulement : f(x), defaut 'demi-sinus'. Spencer impose 'constante'. */
@@ -143,6 +181,8 @@ export type ResultatCercle =
       avertissements: string[];
       /** Armatures comptees dans le cercle (sens = +1 seulement) ; [] sinon. */
       renforts: { y: number; xCoupe: number; T: number }[];
+      /** Renforts generaux coupes par la surface : force retenue et ce qui gouverne. */
+      renfortsGeneraux: ForceRenfortGeneral[];
       methode: MethodeStabilite;
       /** Spencer : tan(theta) ; M-P : lambda ; Bishop : null. */
       lambda: number | null;
@@ -318,6 +358,36 @@ function verifierDonnees(d: DonneesBishop): number {
       throw new Error('La résistance d\'arrachement rpo d\'un renfort doit être positive ou nulle (kN/m par m ancré).');
     }
   }
+  (d.renfortsGeneraux ?? []).forEach((r, k) => {
+    const nom = `Le renfort général ${k + 1}`;
+    if (r.type !== 'geosynthetique' && r.type !== 'clou' && r.type !== 'tirant') {
+      throw new Error(`${nom} : type inconnu (géosynthétique, clou ou tirant).`);
+    }
+    if (!Number.isFinite(r.x0) || !Number.isFinite(r.y0)) {
+      throw new Error(`${nom} : les coordonnées de la tête doivent être finies (m).`);
+    }
+    if (!(Number.isFinite(r.L) && r.L > 0)) {
+      throw new Error(`${nom} : la longueur L doit être strictement positive (m).`);
+    }
+    if (!(Number.isFinite(r.inclinaison) && r.inclinaison > -90 && r.inclinaison < 90)) {
+      throw new Error(`${nom} : l'inclinaison doit être comprise strictement entre −90 et 90 degrés.`);
+    }
+    if (r.sens !== 1 && r.sens !== -1) {
+      throw new Error(`${nom} : le sens doit valoir 1 ou −1.`);
+    }
+    if (!(Number.isFinite(r.Rt) && r.Rt >= 0)) {
+      throw new Error(`${nom} : la résistance de calcul Rt doit être positive ou nulle (kN/m).`);
+    }
+    if (!(Number.isFinite(r.rpo) && r.rpo >= 0)) {
+      throw new Error(`${nom} : la résistance d'arrachement rpo doit être positive ou nulle (kN/m par m ancré).`);
+    }
+    if (r.longueurLibre !== undefined && !(r.longueurLibre >= 0 && r.longueurLibre < r.L)) {
+      throw new Error(`${nom} : la longueur libre doit être comprise entre 0 et L (m).`);
+    }
+    if (r.Rtete !== undefined && !(r.Rtete >= 0)) {
+      throw new Error(`${nom} : la résistance en tête Rtete doit être positive ou nulle (kN/m).`);
+    }
+  });
   return n;
 }
 
@@ -526,6 +596,8 @@ interface Preparation {
   cosA: number[];
   sinA: number[];
   armatures: { y: number; xCoupe: number; T: number }[];
+  /** Renforts generaux coupes : resultat, tranche porteuse, composantes de la force retenue. */
+  generaux: { res: ForceRenfortGeneral; tranche: number; Tx: number; Ty: number }[];
   momentArmatures: number;
   cb: CombinaisonStabilite;
   c: Cercle;
@@ -640,7 +712,42 @@ function preparer(d: DonneesBishop, c: Cercle, n: number): Preparation | { valid
     }
   }
 
-  return { arc, tranches, avertissements, sens, D, Wn, tanPhi, cd, T, cosA, sinA, armatures, momentArmatures, cb, c };
+  // Renforts generaux : le point de coupe est la sortie de l'axe hors du disque (racine la plus
+  // grande), sur l'arc inferieur. La force T tire le massif vers l'interieur, le long de l'axe,
+  // sans multiplication par gammaG ni gammaQ.
+  const generaux: Preparation['generaux'] = [];
+  (d.renfortsGeneraux ?? []).forEach((r, indice) => {
+    if (r.sens !== sens) return;
+    const th = (r.inclinaison * Math.PI) / 180;
+    const ux = r.sens * Math.cos(th);
+    const uy = -Math.sin(th);
+    const wx = r.x0 - c.xc;
+    const wy = r.y0 - c.yc;
+    const bq = ux * wx + uy * wy;
+    const disc = bq * bq - (wx * wx + wy * wy - c.R * c.R);
+    if (!(disc > 0)) return;
+    const s = -bq + Math.sqrt(disc);
+    if (!(s > 0 && s < r.L)) return;
+    const xCoupe = r.x0 + s * ux;
+    const yCoupe = r.y0 + s * uy;
+    if (!(yCoupe < c.yc)) return;
+    if (!(arc.xa <= xCoupe && xCoupe <= arc.xb)) return;
+    const libre = r.longueurLibre ?? 0;
+    const Lstable = r.L - Math.max(s, libre);
+    const Ltete = Math.max(0, s - libre);
+    const aRupt = r.Rt;
+    const aStable = r.rpo * Lstable;
+    const aTete = (r.Rtete ?? Infinity) + r.rpo * Ltete;
+    const Tr = Math.min(aRupt, aStable, aTete);
+    const gouverne: GouverneRenfort =
+      aRupt <= aStable && aRupt <= aTete ? 'rupture' : aStable <= aTete ? 'arrachement-stable' : 'arrachement-tete';
+    const tranche = Math.min(n - 1, Math.max(0, Math.floor((xCoupe - arc.xa) / b)));
+    // Moment de la force sur le massif autour du centre, compte positif dans le sens resistant.
+    momentArmatures += sens * ((xCoupe - c.xc) * (Tr * uy) - (yCoupe - c.yc) * (Tr * ux));
+    generaux.push({ res: { indice, xCoupe, yCoupe, T: Tr, gouverne }, tranche, Tx: Tr * Math.cos(th), Ty: Tr * Math.sin(th) });
+  });
+
+  return { arc, tranches, avertissements, sens, D, Wn, tanPhi, cd, T, cosA, sinA, armatures, generaux, momentArmatures, cb, c };
 }
 
 function analyser(d: DonneesBishop, c: Cercle, n: number): ResultatCercle {
@@ -692,6 +799,7 @@ function analyser(d: DonneesBishop, c: Cercle, n: number): ResultatCercle {
     tranches,
     avertissements,
     renforts: armatures,
+    renfortsGeneraux: p.generaux.map((g) => g.res),
     methode: 'bishop',
     lambda: null,
     Fm: null,
@@ -741,6 +849,8 @@ interface RepereGLE {
   ul: number[];
   /** Effort d'armature applique a la tranche, kN/m. */
   Tr: number[];
+  /** Composante verticale (vers le bas) de l'effort d'armature sur la tranche, kN/m. */
+  Ty: number[];
   /** Indice dans le repere d'origine. */
   idx: number[];
   /** Dernier mu valable pour une interface : mu[j] = lambda f_j, j = 0..n. */
@@ -751,7 +861,7 @@ function construireRepere(p: Preparation, fonction: FonctionInterTranches): Repe
   const n = p.tranches.length;
   const idx: number[] = [];
   for (let j = 0; j < n; j++) idx.push(p.sens === 1 ? n - 1 - j : j);
-  const r: RepereGLE = { n, W: [], cos: [], sin: [], tp: [], cl: [], ult: [], ul: [], Tr: new Array(n).fill(0), idx, f: [] };
+  const r: RepereGLE = { n, W: [], cos: [], sin: [], tp: [], cl: [], ult: [], ul: [], Tr: new Array(n).fill(0), Ty: new Array(n).fill(0), idx, f: [] };
   for (let j = 0; j < n; j++) {
     const i = idx[j];
     const t = p.tranches[i];
@@ -770,6 +880,13 @@ function construireRepere(p: Preparation, fonction: FonctionInterTranches): Repe
     const b = p.tranches[0].b;
     const i = Math.min(n - 1, Math.max(0, Math.floor((a.xCoupe - xa) / b)));
     r.Tr[idx.indexOf(i)] += a.T;
+  }
+  // Renforts generaux : composante horizontale (vers l'amont du glissement) et composante
+  // verticale (vers le bas si le renfort descend vers l'interieur).
+  for (const g of p.generaux) {
+    const j = idx.indexOf(g.tranche);
+    r.Tr[j] += g.Tx;
+    r.Ty[j] += g.Ty;
   }
   for (let k = 0; k <= n; k++) {
     r.f.push(k === 0 || k === n ? 0 : fonction === 'constante' ? 1 : Math.sin((Math.PI * k) / n));
@@ -800,9 +917,10 @@ function balayer(r: RepereGLE, F: number, lambda: number): BalayageGLE | null {
     const muN = lambda * r.f[j + 1];
     const den = 1 + (q * muN) / mc;
     if (!(Math.abs(den) > 1e-9)) return null;
-    const rhs = e + (q * (r.W[j] + Xj - K * r.sin[j])) / mc - K * r.cos[j] - r.Tr[j] / F;
+    const Wj = r.W[j] + r.Ty[j] / F;
+    const rhs = e + (q * (Wj + Xj - K * r.sin[j])) / mc - K * r.cos[j] - r.Tr[j] / F;
     const eNew = rhs / den;
-    const Nj = (r.W[j] + Xj - muN * eNew - K * r.sin[j]) / mc;
+    const Nj = (Wj + Xj - muN * eNew - K * r.sin[j]) / mc;
     if (!Number.isFinite(eNew) || !Number.isFinite(Nj)) return null;
     somme += r.cl[j] + Math.max(0, Nj - r.ul[j]) * r.tp[j];
     N.push(Nj);
@@ -1010,6 +1128,7 @@ function resoudreGLE(d: DonneesBishop, p: Preparation): ResultatCercle {
     tranches: p.tranches,
     avertissements,
     renforts: p.armatures,
+    renfortsGeneraux: p.generaux.map((g) => g.res),
     methode: d.methode as MethodeStabilite,
     lambda,
     Fm: fin.Fm / g.rho,
