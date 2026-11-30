@@ -84,6 +84,11 @@ export interface Renfort {
   rpo: number;
 }
 
+/** Methode d'equilibre limite sur cercles. Bishop simplifie par defaut (chemin historique). */
+export type MethodeStabilite = 'bishop' | 'spencer' | 'morgenstern-price';
+/** Fonction f(x) des forces inter-tranches X = lambda f(x) E (Morgenstern et Price, 1965). */
+export type FonctionInterTranches = 'constante' | 'demi-sinus';
+
 export interface DonneesBishop {
   profil: Point[];
   couches: CoucheTalus[];
@@ -103,6 +108,10 @@ export interface DonneesBishop {
   regions?: RegionMateriau[];
   /** Lits d'armatures ; absent ou vide : aucune force. */
   renforts?: Renfort[];
+  /** Methode ; absent ou 'bishop' : Bishop simplifie, chemin et nombres inchanges. */
+  methode?: MethodeStabilite;
+  /** Morgenstern-Price seulement : f(x), defaut 'demi-sinus'. Spencer impose 'constante'. */
+  fonction?: FonctionInterTranches;
 }
 
 export interface Tranche {
@@ -134,6 +143,12 @@ export type ResultatCercle =
       avertissements: string[];
       /** Armatures comptees dans le cercle (sens = +1 seulement) ; [] sinon. */
       renforts: { y: number; xCoupe: number; T: number }[];
+      methode: MethodeStabilite;
+      /** Spencer : tan(theta) ; M-P : lambda ; Bishop : null. */
+      lambda: number | null;
+      /** Facteurs des moments et des forces a la convergence (null pour Bishop). */
+      Fm: number | null;
+      Ff: number | null;
     }
   | { valide: false; motif: string };
 
@@ -176,6 +191,12 @@ function verifierDonnees(d: DonneesBishop): number {
   const n = d.nbTranches ?? NB_TRANCHES_DEFAUT;
   if (!Number.isInteger(n) || n < 1) {
     throw new Error('Le nombre de tranches doit être un entier au moins égal à 1.');
+  }
+  if (d.methode !== undefined && !['bishop', 'spencer', 'morgenstern-price'].includes(d.methode)) {
+    throw new Error('La méthode doit être « bishop », « spencer » ou « morgenstern-price ».');
+  }
+  if (d.fonction !== undefined && !['constante', 'demi-sinus'].includes(d.fonction)) {
+    throw new Error('La fonction inter-tranches doit être « constante » ou « demi-sinus ».');
   }
   if (!d.profil || d.profil.length < 2) {
     throw new Error('Le profil du talus doit compter au moins 2 points.');
@@ -491,7 +512,26 @@ function poidsColonneZones(d: DonneesBishop, xm: number, yb: number, ys: number,
  * source unique), pas tranche par tranche ; le numerateur garde les poids
  * caracteristiques (EN 1997-1:2004, 2.4.7.3.2 et 11.5.1).
  */
-function analyser(d: DonneesBishop, c: Cercle, n: number): ResultatCercle {
+interface Preparation {
+  arc: { xa: number; xb: number };
+  tranches: Tranche[];
+  avertissements: string[];
+  sens: 1 | -1;
+  D: number;
+  Wn: number[];
+  tanPhi: number[];
+  /** Cohesion de calcul (ou cu) de la base de chaque tranche, kPa. */
+  cd: number[];
+  T: number[];
+  cosA: number[];
+  sinA: number[];
+  armatures: { y: number; xCoupe: number; T: number }[];
+  momentArmatures: number;
+  cb: CombinaisonStabilite;
+  c: Cercle;
+}
+
+function preparer(d: DonneesBishop, c: Cercle, n: number): Preparation | { valide: false; motif: string } {
   const arc = arcSousTerrain(d.profil, c);
   if (typeof arc === 'string') return { valide: false, motif: arc };
 
@@ -557,6 +597,7 @@ function analyser(d: DonneesBishop, c: Cercle, n: number): ResultatCercle {
 
   // Termes resistants T_i et tangentes de calcul par tranche.
   const tanPhi: number[] = [];
+  const cd: number[] = [];
   const T: number[] = [];
   const cosA: number[] = [];
   const sinA: number[] = [];
@@ -567,13 +608,15 @@ function analyser(d: DonneesBishop, c: Cercle, n: number): ResultatCercle {
     sinA.push(Math.sin(t.alpha));
     if (couche.drainage === 'draine') {
       const tp = Math.tan(couche.phi as number) / cb.sol.gPhi.valeur;
-      const cd = (couche.c as number) / cb.sol.gC.valeur;
+      const cdi = (couche.c as number) / cb.sol.gC.valeur;
+      cd.push(cdi);
       tanPhi.push(tp);
       // Effort normal effectif borne a 0 : une sous-pression superieure au poids ne cree
       // pas de frottement negatif.
-      T.push(cd * t.b + Math.max(0, Wn[i] - t.u * t.b) * tp);
+      T.push(cdi * t.b + Math.max(0, Wn[i] - t.u * t.b) * tp);
     } else {
       tanPhi.push(0);
+      cd.push((couche.cu as number) / cb.sol.gCu.valeur);
       T.push(((couche.cu as number) / cb.sol.gCu.valeur) * t.b);
     }
   }
@@ -597,6 +640,14 @@ function analyser(d: DonneesBishop, c: Cercle, n: number): ResultatCercle {
     }
   }
 
+  return { arc, tranches, avertissements, sens, D, Wn, tanPhi, cd, T, cosA, sinA, armatures, momentArmatures, cb, c };
+}
+
+function analyser(d: DonneesBishop, c: Cercle, n: number): ResultatCercle {
+  const p = preparer(d, c, n);
+  if ('motif' in p) return p;
+  if (d.methode === 'spencer' || d.methode === 'morgenstern-price') return resoudreGLE(d, p);
+  const { tranches, avertissements, sens, D, tanPhi, T, cosA, sinA, armatures, momentArmatures, cb } = p;
   // alpha est compte positif dans le sens du glissement (sens * sin alpha, comme dans D).
   const mAlpha = (i: number, F: number): number => cosA[i] + (sens * sinA[i] * tanPhi[i]) / F;
   let F = 1;
@@ -641,6 +692,328 @@ function analyser(d: DonneesBishop, c: Cercle, n: number): ResultatCercle {
     tranches,
     avertissements,
     renforts: armatures,
+    methode: 'bishop',
+    lambda: null,
+    Fm: null,
+    Ff: null,
+  };
+}
+
+// ---------------------------------------------------------------------------------------------
+// Methodes a equilibre limite generale (Fredlund et Krahn, 1977 ; Spencer, 1967 ; Morgenstern et
+// Price, 1965) sur cercles. Les tranches, poids, pressions interstitielles, coefficients partiels
+// et armatures viennent de preparer(), commun avec Bishop.
+//
+// Repere de glissement : les tranches sont numerotees de l'amont (j = 0) vers l'aval (j = n - 1) et
+// alpha' = sens . alpha est positif quand la base descend vers l'aval. E_j est la poussee normale
+// a l'interface j (amont de la tranche j), X_j = lambda f_j E_j l'effort vertical, positif vers le
+// bas sur la tranche j ; E_0 = X_0 = E_n = X_n = 0. Equilibre d'une tranche, avec N la normale
+// totale a la base et S = cap / F le cisaillement mobilise, cap = c l + (N - u l) tan(phi) :
+//   vertical    N cos(a') + S sin(a') = W + X_j - X_(j+1)
+//   horizontal  E_(j+1) = E_j + N sin(a') - S cos(a') - T / F
+// Les efforts des armatures sont mobilises avec le meme facteur F que le sol (T / F), ce qui donne
+// F_m(lambda = 0) = Bishop. F_m : equilibre des moments autour du centre ; F_f : E_n = 0.
+// ---------------------------------------------------------------------------------------------
+
+const LAMBDA_MAX = 1.5;
+
+interface BalayageGLE {
+  /** Poussee a l'extremite aval (doit s'annuler), kN/m. */
+  En: number;
+  /** Somme des capacites de cisaillement de base cap_j (kN/m). */
+  somme: number;
+  E: number[];
+  N: number[];
+  m: number[];
+  borne: boolean;
+}
+
+/** Donnees de la formulation, dans le repere de glissement. */
+interface RepereGLE {
+  n: number;
+  W: number[];
+  cos: number[];
+  sin: number[];
+  tp: number[];
+  /** c l et u l tan(phi) : K = (cl - ul tp) / F. */
+  cl: number[];
+  ult: number[];
+  ul: number[];
+  /** Effort d'armature applique a la tranche, kN/m. */
+  Tr: number[];
+  /** Indice dans le repere d'origine. */
+  idx: number[];
+  /** Dernier mu valable pour une interface : mu[j] = lambda f_j, j = 0..n. */
+  f: number[];
+}
+
+function construireRepere(p: Preparation, fonction: FonctionInterTranches): RepereGLE {
+  const n = p.tranches.length;
+  const idx: number[] = [];
+  for (let j = 0; j < n; j++) idx.push(p.sens === 1 ? n - 1 - j : j);
+  const r: RepereGLE = { n, W: [], cos: [], sin: [], tp: [], cl: [], ult: [], ul: [], Tr: new Array(n).fill(0), idx, f: [] };
+  for (let j = 0; j < n; j++) {
+    const i = idx[j];
+    const t = p.tranches[i];
+    const l = t.b / p.cosA[i];
+    r.W.push(p.Wn[i]);
+    r.cos.push(p.cosA[i]);
+    r.sin.push(p.sens * p.sinA[i]);
+    r.tp.push(p.tanPhi[i]);
+    r.cl.push(p.cd[i] * l);
+    r.ul.push(t.u * l);
+    r.ult.push(t.u * l * p.tanPhi[i]);
+  }
+  // Armatures : sens = +1 seulement ; force sur la tranche qui contient le point de coupe.
+  for (const a of p.armatures) {
+    const xa = p.arc.xa;
+    const b = p.tranches[0].b;
+    const i = Math.min(n - 1, Math.max(0, Math.floor((a.xCoupe - xa) / b)));
+    r.Tr[idx.indexOf(i)] += a.T;
+  }
+  for (let k = 0; k <= n; k++) {
+    r.f.push(k === 0 || k === n ? 0 : fonction === 'constante' ? 1 : Math.sin((Math.PI * k) / n));
+  }
+  return r;
+}
+
+/**
+ * Balayage amont-aval pour F et lambda donnes. Rend null si une tranche est degeneree
+ * (m_alpha <= 0, ou dénominateur de l'implicite nul).
+ */
+function balayer(r: RepereGLE, F: number, lambda: number): BalayageGLE | null {
+  const { n } = r;
+  const E: number[] = [0];
+  const N: number[] = [];
+  const m: number[] = [];
+  let somme = 0;
+  let borne = false;
+  let e = 0;
+  for (let j = 0; j < n; j++) {
+    const brut = r.cos[j] + (r.sin[j] * r.tp[j]) / F;
+    if (!(brut > 0)) return null;
+    if (brut < M_ALPHA_MIN) borne = true;
+    const mc = Math.max(M_ALPHA_MIN, brut);
+    const K = (r.cl[j] - r.ult[j]) / F;
+    const q = r.sin[j] - (r.tp[j] * r.cos[j]) / F;
+    const Xj = lambda * r.f[j] * e;
+    const muN = lambda * r.f[j + 1];
+    const den = 1 + (q * muN) / mc;
+    if (!(Math.abs(den) > 1e-9)) return null;
+    const rhs = e + (q * (r.W[j] + Xj - K * r.sin[j])) / mc - K * r.cos[j] - r.Tr[j] / F;
+    const eNew = rhs / den;
+    const Nj = (r.W[j] + Xj - muN * eNew - K * r.sin[j]) / mc;
+    if (!Number.isFinite(eNew) || !Number.isFinite(Nj)) return null;
+    somme += r.cl[j] + Math.max(0, Nj - r.ul[j]) * r.tp[j];
+    N.push(Nj);
+    m.push(mc);
+    E.push(eNew);
+    e = eNew;
+  }
+  return { En: e, somme, E, N, m, borne };
+}
+
+/** F_m(lambda) : point fixe F = (somme cap + moment des armatures / R) / D. */
+function facteurMoments(r: RepereGLE, Dc: number, mArm: number, lambda: number, F0: number): number | null {
+  let F = F0;
+  for (let it = 0; it < ITERATIONS_MAX; it++) {
+    const b = balayer(r, F, lambda);
+    if (!b) return null;
+    const Fn = (b.somme + mArm) / Dc;
+    if (!Number.isFinite(Fn) || Fn <= 0) return null;
+    if (Math.abs(Fn - F) < 1e-12 * Fn) return Fn;
+    F = Fn;
+  }
+  return null;
+}
+
+/** F_f(lambda) : zero de la poussee aval E_n(F), par secante depuis F0. */
+function facteurForces(r: RepereGLE, lambda: number, F0: number): number | null {
+  const g = (F: number): number | null => {
+    const b = balayer(r, F, lambda);
+    return b ? b.En : null;
+  };
+  let a = F0;
+  let b = F0 * 1.01;
+  let ga = g(a);
+  let gb = g(b);
+  if (ga === null || gb === null) return null;
+  for (let it = 0; it < 100; it++) {
+    if (ga === gb) return Math.abs(ga) < 1e-9 ? b : null;
+    let c = b - (gb * (b - a)) / (gb - ga);
+    if (!Number.isFinite(c)) return null;
+    // Garde-fou : pas plus d'un facteur 2 par iteration, F reste positif.
+    c = Math.min(Math.max(c, b / 2), b * 2);
+    const gc = g(c);
+    if (gc === null) return null;
+    a = b;
+    ga = gb;
+    b = c;
+    gb = gc;
+    if (Math.abs(b - a) < 1e-12 * b && Math.abs(gb) < 1e-8 * Math.max(1, Math.abs(r.W[0]))) return b;
+    if (Math.abs(b - a) < 1e-13 * b) return b;
+  }
+  return null;
+}
+
+function parametresGLE(p: Preparation): { r: (f: FonctionInterTranches) => RepereGLE; Dc: number; rho: number; mArm: number } | null {
+  let Dc = 0;
+  for (let i = 0; i < p.tranches.length; i++) Dc += p.Wn[i] * p.sens * p.sinA[i];
+  if (!(Dc > 0)) return null;
+  return { r: (f) => construireRepere(p, f), Dc, rho: p.D / Dc, mArm: p.momentArmatures / p.c.R };
+}
+
+function fonctionDe(d: DonneesBishop): FonctionInterTranches {
+  if (d.methode === 'spencer') return 'constante';
+  return d.fonction ?? 'demi-sinus';
+}
+
+/**
+ * Facteurs F_m et F_f pour un lambda donne (mise au point, tests) : pas de recherche de lambda.
+ * Rend null pour un cercle sans arc valable ou si un balayage degenere. Meme echelle que F.
+ */
+export function facteursGLE(
+  d: DonneesBishop,
+  c: Cercle,
+  lambda: number,
+  fonction: FonctionInterTranches = 'demi-sinus'
+): { Fm: number; Ff: number } | null {
+  const n = verifierDonnees(d);
+  verifierCercle(c);
+  const p = preparer(d, c, n);
+  if ('motif' in p) return null;
+  const g = parametresGLE(p);
+  if (!g) return null;
+  const r = g.r(fonction);
+  const Fm = facteurMoments(r, g.Dc, g.mArm, lambda, 1);
+  if (Fm === null) return null;
+  const Ff = facteurForces(r, lambda, Fm);
+  if (Ff === null) return null;
+  return { Fm: Fm / g.rho, Ff: Ff / g.rho };
+}
+
+function resoudreGLE(d: DonneesBishop, p: Preparation): ResultatCercle {
+  const g = parametresGLE(p);
+  if (!g) return { valide: false, motif: 'moment moteur nul ou négatif dans le sens du glissement' };
+  const fonction = fonctionDe(d);
+  const r = g.r(fonction);
+  const nom = d.methode === 'spencer' ? 'Spencer' : 'Morgenstern-Price';
+
+  let Fcache = 1;
+  const h = (lambda: number): { Fm: number; Ff: number } | null => {
+    const Fm = facteurMoments(r, g.Dc, g.mArm, lambda, Fcache);
+    if (Fm === null) return null;
+    const Ff = facteurForces(r, lambda, Fm);
+    if (Ff === null) return null;
+    Fcache = Fm;
+    return { Fm, Ff };
+  };
+  const ecart = (lambda: number): number | null => {
+    const v = h(lambda);
+    return v ? (v.Fm - v.Ff) / v.Fm : null;
+  };
+  const TOL = 1e-11;
+
+  // 1. Secante depuis lambda = 0.
+  let lambda: number | null = null;
+  let l0 = 0;
+  let l1 = 0.1;
+  let e0 = ecart(l0);
+  let e1 = ecart(l1);
+  if (e0 !== null && Math.abs(e0) < TOL) lambda = 0;
+  for (let it = 0; lambda === null && it < 60 && e0 !== null && e1 !== null; it++) {
+    if (Math.abs(e1) < TOL) {
+      lambda = l1;
+      break;
+    }
+    if (e1 === e0) break;
+    const l2 = l1 - (e1 * (l1 - l0)) / (e1 - e0);
+    if (!Number.isFinite(l2) || Math.abs(l2) > LAMBDA_MAX) break;
+    const e2 = ecart(l2);
+    l0 = l1;
+    e0 = e1;
+    l1 = l2;
+    e1 = e2;
+    if (e2 === null) break;
+  }
+  // 2. Repli : balayage de [-LAMBDA_MAX ; LAMBDA_MAX], puis Illinois sur le changement de signe le plus proche de 0.
+  if (lambda === null) {
+    const pas = 0.1;
+    const pts: { l: number; e: number }[] = [];
+    for (let k = -Math.round(LAMBDA_MAX / pas); k <= Math.round(LAMBDA_MAX / pas); k++) {
+      const l = k * pas;
+      const e = ecart(l);
+      if (e !== null) pts.push({ l, e });
+    }
+    let meilleur: { a: { l: number; e: number }; b: { l: number; e: number } } | null = null;
+    for (let k = 0; k + 1 < pts.length; k++) {
+      if (Math.abs(pts[k + 1].l - pts[k].l) > pas * 1.01) continue;
+      if (pts[k].e * pts[k + 1].e <= 0) {
+        const dist = Math.min(Math.abs(pts[k].l), Math.abs(pts[k + 1].l));
+        const dm = meilleur ? Math.min(Math.abs(meilleur.a.l), Math.abs(meilleur.b.l)) : Infinity;
+        if (dist < dm) meilleur = { a: pts[k], b: pts[k + 1] };
+      }
+    }
+    if (meilleur) {
+      let { a, b } = meilleur;
+      let side = 0;
+      for (let it = 0; it < 100; it++) {
+        const l = (a.l * b.e - b.l * a.e) / (b.e - a.e);
+        const e = ecart(l);
+        if (e === null) break;
+        if (Math.abs(e) < TOL) {
+          lambda = l;
+          break;
+        }
+        if (e * b.e > 0) {
+          b = { l, e };
+          if (side === -1) a = { l: a.l, e: a.e / 2 };
+          side = -1;
+        } else {
+          a = { l, e };
+          if (side === 1) b = { l: b.l, e: b.e / 2 };
+          side = 1;
+        }
+      }
+    }
+  }
+  if (lambda === null) {
+    return { valide: false, motif: `${nom} : pas de λ dans [−${LAMBDA_MAX} ; ${LAMBDA_MAX}] tel que F_m = F_f (non-convergence)` };
+  }
+
+  const fin = h(lambda);
+  if (!fin) return { valide: false, motif: `${nom} : non-convergence au λ retenu` };
+  const F = fin.Fm / g.rho;
+  const bal = balayer(r, fin.Fm, lambda);
+  if (!bal || !Number.isFinite(F) || F <= 0) return { valide: false, motif: `${nom} : F non physique` };
+
+  const avertissements = [...p.avertissements];
+  const Emax = Math.max(...bal.E);
+  if (!(Emax > 0)) {
+    return { valide: false, motif: `${nom} : poussées inter-tranches de signe aberrant (aucune compression)` };
+  }
+  if (bal.E.some((e) => e < -1e-6 * Emax)) {
+    avertissements.push('poussée inter-tranches négative (traction) sur une partie de l\'arc');
+  }
+  if (bal.borne) avertissements.push('m_α borné à 0,2 : sortie de glissement raide');
+  if (bal.N.some((Nj, j) => Nj - r.ul[j] < 0)) {
+    avertissements.push('pression interstitielle supérieure à la contrainte normale sur une tranche');
+  }
+  for (let j = 0; j < r.n; j++) p.tranches[r.idx[j]].mAlpha = bal.m[j];
+
+  return {
+    valide: true,
+    F,
+    taux: p.cb.gRe.valeur / F,
+    sens: p.sens,
+    momentMoteur: p.D * p.c.R,
+    tranches: p.tranches,
+    avertissements,
+    renforts: p.armatures,
+    methode: d.methode as MethodeStabilite,
+    lambda,
+    Fm: fin.Fm / g.rho,
+    Ff: fin.Ff / g.rho,
   };
 }
 

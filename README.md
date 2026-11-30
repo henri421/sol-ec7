@@ -29,6 +29,7 @@ l'importent.
 - **Stabilité générale** (`stabilite.ts`) : Bishop simplifié sur cercles, nappe, bandes de charge,
   zones de massif renforcé, lits d'armatures horizontaux et, en option (`regions`), matériaux en
   polygones (limites inclinées, lentilles) prioritaires sur les zones et les couches horizontales.
+  Option `methode` : `'spencer'` ou `'morgenstern-price'` (`fonction` : `'constante'` ou `'demi-sinus'`) en équilibre limite général (Fredlund et Krahn 1977), forces et moments, armatures comprises ; sans `methode`, Bishop inchangé.
 
 Unités : m, kN, kPa, kN/m³ ; angles en radians.
 
