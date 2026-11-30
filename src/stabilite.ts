@@ -61,6 +61,17 @@ export interface ZoneMateriau {
 }
 
 /**
+ * Polygone de materiau (limites inclinees, lentilles, remblais). Prioritaire sur les zones et
+ * sur les couches : la premiere region qui contient un point gagne, un point sur une arete lui
+ * appartient. Aucun controle de recouvrement entre regions (la premiere gagne).
+ */
+export interface RegionMateriau {
+  /** Sommets dans l'ordre, polygone ferme implicitement, non croise (au moins 3 points). */
+  contour: Point[];
+  couche: CoucheTalus;
+}
+
+/**
  * Lit d'armatures horizontal, de x0 a x1 a la cote y. Rt (kN/m) et rpo (kN/m par metre
  * ancre) sont des valeurs de calcul, deja divisees par leurs gammas. Annexe F.3.1 de
  * l'EN 1997-3:2025 : ces forces entrent dans Bishop sans multiplication par gammaG ni gammaQ.
@@ -85,6 +96,11 @@ export interface DonneesBishop {
   nbTranches?: number;
   /** Zones de materiau (massif renforce) ; absent ou vide : couches seules. */
   zones?: ZoneMateriau[];
+  /**
+   * Polygones de materiau ; absent ou vide : zones et couches seules (chemin inchange).
+   * Priorite : regions, puis zones, puis couches horizontales.
+   */
+  regions?: RegionMateriau[];
   /** Lits d'armatures ; absent ou vide : aucune force. */
   renforts?: Renfort[];
 }
@@ -235,6 +251,38 @@ function verifierDonnees(d: DonneesBishop): number {
       throw new Error(`La résistance non drainée cu de la couche ${cz.nom} de la zone doit être strictement positive (kPa).`);
     }
   }
+  (d.regions ?? []).forEach((rg, k) => {
+    const nom = `${k + 1} (${rg.couche?.nom ?? '?'})`;
+    if (!rg.contour || rg.contour.length < 3) {
+      throw new Error(`La région ${nom} doit compter au moins 3 sommets.`);
+    }
+    if (rg.contour.some((p) => !Number.isFinite(p.x) || !Number.isFinite(p.y))) {
+      throw new Error(`Les sommets de la région ${nom} doivent avoir des coordonnées finies (m).`);
+    }
+    let aire2 = 0;
+    for (let i = 0; i < rg.contour.length; i++) {
+      const p = rg.contour[i];
+      const q = rg.contour[(i + 1) % rg.contour.length];
+      aire2 += p.x * q.y - q.x * p.y;
+    }
+    if (!(Math.abs(aire2) > EPS)) {
+      throw new Error(`L'aire de la région ${nom} est nulle (sommets alignés ou confondus).`);
+    }
+    const cr = rg.couche;
+    if (!(cr.gamma > 0) || !(cr.gammaSat > 0)) {
+      throw new Error(`Les poids volumiques de la couche ${cr.nom} de la région ${k + 1} doivent être strictement positifs (kN/m³).`);
+    }
+    if (cr.drainage === 'draine') {
+      if (cr.phi === undefined || !(cr.phi > 0 && cr.phi < Math.PI / 2)) {
+        throw new Error(`L'angle de frottement φ' de la couche ${cr.nom} de la région ${k + 1} doit être dans ]0 ; π/2[ (rad).`);
+      }
+      if (cr.c === undefined || !(cr.c >= 0)) {
+        throw new Error(`La cohésion c' de la couche ${cr.nom} de la région ${k + 1} doit être positive ou nulle (kPa).`);
+      }
+    } else if (cr.cu === undefined || !(cr.cu > 0)) {
+      throw new Error(`La résistance non drainée cu de la couche ${cr.nom} de la région ${k + 1} doit être strictement positive (kPa).`);
+    }
+  });
   for (const r of d.renforts ?? []) {
     if (!Number.isFinite(r.y) || !Number.isFinite(r.x0) || !Number.isFinite(r.x1)) {
       throw new Error('Les cote et abscisses d\'un renfort doivent être finies (m).');
@@ -363,6 +411,37 @@ function coucheEn(d: DonneesBishop, x: number, y: number): CoucheTalus {
   return d.couches[indiceCouche(d.couches, y)];
 }
 
+/** Vrai si (x, y) est dans le polygone ou sur une arete (tolerance EPS). */
+function dansPolygone(contour: Point[], x: number, y: number): boolean {
+  const n = contour.length;
+  let dedans = false;
+  for (let i = 0, j = n - 1; i < n; j = i++) {
+    const a = contour[j];
+    const b = contour[i];
+    // Sur l'arete [a ; b] ?
+    const dx = b.x - a.x;
+    const dy = b.y - a.y;
+    const l2 = dx * dx + dy * dy;
+    if (l2 > 0) {
+      const t = Math.min(1, Math.max(0, ((x - a.x) * dx + (y - a.y) * dy) / l2));
+      if (Math.hypot(a.x + t * dx - x, a.y + t * dy - y) <= EPS) return true;
+    }
+    if (a.y > y !== b.y > y && x < a.x + ((y - a.y) * dx) / dy) dedans = !dedans;
+  }
+  return dedans;
+}
+
+/**
+ * Materiau au point (x, y) : la premiere region qui le contient (arete comprise), sinon la
+ * premiere zone, sinon la couche horizontale de la cote. Sans region, rend celui de coucheEn.
+ */
+export function materiauEn(d: DonneesBishop, x: number, y: number): CoucheTalus {
+  for (const r of d.regions ?? []) {
+    if (dansPolygone(r.contour, x, y)) return r.couche;
+  }
+  return coucheEn(d, x, y);
+}
+
 /**
  * Poids de colonne en présence de zones. La colonne est découpée aux cotes des couches,
  * des zones et de la piézométrique ; chaque morceau prend le poids volumique de la couche
@@ -373,6 +452,17 @@ function poidsColonneZones(d: DonneesBishop, xm: number, yb: number, ys: number,
   const coupures = [yb, ys];
   for (const c of d.couches) coupures.push(c.base);
   for (const z of d.zones ?? []) coupures.push(z.yMin);
+  // Regions : cotes ou la verticale en xm coupe les aretes non verticales.
+  for (const r of d.regions ?? []) {
+    const n = r.contour.length;
+    for (let i = 0; i < n; i++) {
+      const a = r.contour[i];
+      const b = r.contour[(i + 1) % n];
+      if (a.x === b.x) continue;
+      if (xm < Math.min(a.x, b.x) || xm > Math.max(a.x, b.x)) continue;
+      coupures.push(a.y + ((b.y - a.y) * (xm - a.x)) / (b.x - a.x));
+    }
+  }
   if (Number.isFinite(pz)) coupures.push(pz);
   const pts = coupures
     .filter((y) => y >= yb && y <= ys)
@@ -382,7 +472,7 @@ function poidsColonneZones(d: DonneesBishop, xm: number, yb: number, ys: number,
   for (let k = 0; k + 1 < pts.length; k++) {
     const lo = pts[k];
     const hi = pts[k + 1];
-    const couche = coucheEn(d, xm, (lo + hi) / 2);
+    const couche = materiauEn(d, xm, (lo + hi) / 2);
     const sat = Math.max(0, Math.min(hi, pz) - lo);
     const sec = hi - lo - sat;
     surface += couche.gamma * sec + couche.gammaSat * sat;
@@ -411,7 +501,7 @@ function analyser(d: DonneesBishop, c: Cercle, n: number): ResultatCercle {
   const couchesBase: CoucheTalus[] = [];
   let sommeCharge = 0;
   let eauAuDessus = false;
-  const avecZones = (d.zones?.length ?? 0) > 0;
+  const avecZones = (d.zones?.length ?? 0) > 0 || (d.regions?.length ?? 0) > 0;
 
   for (let i = 0; i < n; i++) {
     const xm = arc.xa + (i + 0.5) * b;
@@ -429,7 +519,7 @@ function analyser(d: DonneesBishop, c: Cercle, n: number): ResultatCercle {
       if (bd.nature === 'G') G += bd.q * recouvrement;
       else Q += bd.q * recouvrement;
     }
-    const coucheBase = coucheEn(d, xm, yb);
+    const coucheBase = materiauEn(d, xm, yb);
     couchesBase.push(coucheBase);
     tranches.push({
       x: xm, b, ySol: ys, yBase: yb, alpha, W, G, Q,

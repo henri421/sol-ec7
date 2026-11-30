@@ -26,6 +26,9 @@ l'importent.
   surcharge, cohésion et fissure de traction, résultantes et points d'application) ; coins d'essai
   façon Culmann (terre-plein quelconque, charges linéiques et en bande, cohésion, adhérence,
   répartition le long du parement) ; charges en bande sur un écran (Boussinesq, coin).
+- **Stabilité générale** (`stabilite.ts`) : Bishop simplifié sur cercles, nappe, bandes de charge,
+  zones de massif renforcé, lits d'armatures horizontaux et, en option (`regions`), matériaux en
+  polygones (limites inclinées, lentilles) prioritaires sur les zones et les couches horizontales.
 
 Unités : m, kN, kPa, kN/m³ ; angles en radians.
 
