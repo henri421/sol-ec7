@@ -1,6 +1,7 @@
 /**
  * Stabilite generale d'un talus, d'un deblai ou d'un remblai en deformation plane :
- * methode de Bishop simplifiee sur des cercles (EN 1997-1:2004, section 11 et
+ * methode de Bishop simplifiee sur des cercles (et Spencer, Morgenstern-Price, Janbu simplifie sur
+ * cercles ou polylignes) (EN 1997-1:2004, section 11 et
  * annexe A ; EN 1997-3:2025, 4.6.3). Noyau pur, sans dependance.
  *
  * Unites : m, kN/m, kPa, kN/m3 ; angles en radians. x horizontal croissant, y altitude.
@@ -121,7 +122,21 @@ export interface ForceRenfortGeneral {
 }
 
 /** Methode d'equilibre limite sur cercles. Bishop simplifie par defaut (chemin historique). */
-export type MethodeStabilite = 'bishop' | 'spencer' | 'morgenstern-price';
+export type MethodeStabilite = 'bishop' | 'spencer' | 'morgenstern-price' | 'janbu';
+
+/**
+ * Surface de glissement polyligne, de l'entree a la sortie (x strictement monotones, au moins
+ * 2 segments, donnee dans l'un ou l'autre sens). Un point extreme situe sous le terrain limite la
+ * masse par la verticale en ce point ; un point au-dessus du terrain est ramene au terrain.
+ */
+export interface SurfacePolyligne {
+  points: Point[];
+}
+
+/** Options de analyserSurface : point autour duquel l'equilibre des moments est ecrit (defaut : au-dessus du milieu de la surface). */
+export interface OptionsSurface {
+  pointMoment?: Point;
+}
 /** Fonction f(x) des forces inter-tranches X = lambda f(x) E (Morgenstern et Price, 1965). */
 export type FonctionInterTranches = 'constante' | 'demi-sinus';
 
@@ -232,8 +247,8 @@ function verifierDonnees(d: DonneesBishop): number {
   if (!Number.isInteger(n) || n < 1) {
     throw new Error('Le nombre de tranches doit être un entier au moins égal à 1.');
   }
-  if (d.methode !== undefined && !['bishop', 'spencer', 'morgenstern-price'].includes(d.methode)) {
-    throw new Error('La méthode doit être « bishop », « spencer » ou « morgenstern-price ».');
+  if (d.methode !== undefined && !['bishop', 'spencer', 'morgenstern-price', 'janbu'].includes(d.methode)) {
+    throw new Error('La méthode doit être « bishop », « spencer », « morgenstern-price » ou « janbu ».');
   }
   if (d.fonction !== undefined && !['constante', 'demi-sinus'].includes(d.fonction)) {
     throw new Error('La fonction inter-tranches doit être « constante » ou « demi-sinus ».');
@@ -572,21 +587,188 @@ function poidsColonneZones(d: DonneesBishop, xm: number, yb: number, ys: number,
 }
 
 /**
- * Analyse d'un cercle, donnees deja verifiees. Bishop simplifie :
- * F = [sum T_i / m_i(F)] / sum(W_i sin alpha_i), iteree jusqu'a |dF| < 1e-7.
- * T_i = c_d b + (W_i - u_i b) tan phi_d (drainee) ; T_i = c_u,d b (non drainee).
- * m_i = cos alpha_i + sens sin alpha_i tan phi_d / F. Les surcharges variables suivent
- * le sens du glissement : tranche motrice (sin alpha du meme signe que le sens) ou
- * stabilisatrice (gamma_Q,stb = 0). Mode « effets » (DA1-1, DA2) : gamma_G,dst porte
- * sur l'effet, le moment moteur net des charges permanentes (poids du sol, action de
- * source unique), pas tranche par tranche ; le numerateur garde les poids
- * caracteristiques (EN 1997-1:2004, 2.4.7.3.2 et 11.5.1).
+ * Geometrie de la surface de glissement, tout ce que preparer() lit de la surface : une base de
+ * tranche est un segment de la surface (cercle : arc a midpoint ; polyligne : segment de droite).
+ * La verification des donnees et la preparation des tranches sont ainsi codees une seule fois.
  */
+interface Glissement {
+  arc: { xa: number; xb: number };
+  /** Nombre de tranches. */
+  n: number;
+  /** Milieu et largeur de la tranche i. */
+  tranche: (i: number) => { xm: number; b: number };
+  /** Indice de la tranche qui contient l'abscisse x (borne a [0 ; n - 1]). */
+  trancheDe: (x: number) => number;
+  /** Cote de la base en x, et sa pente (rad, positive quand elle remonte vers la droite). */
+  yBase: (x: number) => number;
+  alphaBase: (x: number) => number;
+  /** Abscisse de coupe, la plus a l'arriere, de la surface avec la droite y = cote ; null si aucune. */
+  coupeHoriz: (y: number) => number | null;
+  /** Abscisse curviligne s la plus lointaine de la coupe de l'axe (x0, y0) + s (ux, uy) ; null si aucune. */
+  coupeAxe: (x0: number, y0: number, ux: number, uy: number) => number | null;
+  /** Cercle : le centre sert de point de moment. Polyligne : cercle absent, point de moment O. */
+  cercle?: Cercle;
+  O: Point;
+}
+
+function glissementCercle(profil: Point[], c: Cercle, n: number): Glissement | string {
+  const arc = arcSousTerrain(profil, c);
+  if (typeof arc === 'string') return arc;
+  const b = (arc.xb - arc.xa) / n;
+  return {
+    arc,
+    n,
+    tranche: (i) => ({ xm: arc.xa + (i + 0.5) * b, b }),
+    trancheDe: (x) => Math.min(n - 1, Math.max(0, Math.floor((x - arc.xa) / b))),
+    yBase: (x) => ordonneeArc(c, x),
+    alphaBase: (x) => Math.asin(Math.min(1, Math.max(-1, (x - c.xc) / c.R))),
+    // Le point de coupe est a l'arriere du cercle : xc + sqrt(R^2 - (yc - y)^2).
+    coupeHoriz: (y) => {
+      if (!(y < c.yc)) return null;
+      const dy = c.yc - y;
+      if (!(c.R * c.R - dy * dy > 0)) return null;
+      return c.xc + Math.sqrt(c.R * c.R - dy * dy);
+    },
+    // Sortie de l'axe hors du disque (racine la plus grande), sur l'arc inferieur.
+    coupeAxe: (x0, y0, ux, uy) => {
+      const wx = x0 - c.xc;
+      const wy = y0 - c.yc;
+      const bq = ux * wx + uy * wy;
+      const disc = bq * bq - (wx * wx + wy * wy - c.R * c.R);
+      if (!(disc > 0)) return null;
+      const s = -bq + Math.sqrt(disc);
+      if (!(y0 + s * uy < c.yc)) return null;
+      return s;
+    },
+    cercle: c,
+    O: { x: c.xc, y: c.yc },
+  };
+}
+
+/** Leve sur une polyligne incoherente ; rend les points ranges par x croissants. */
+function verifierSurface(s: SurfacePolyligne): Point[] {
+  if (!s || !Array.isArray(s.points) || s.points.length < 3) {
+    throw new Error('La surface polyligne doit compter au moins 2 segments (3 points).');
+  }
+  if (s.points.some((p) => !Number.isFinite(p.x) || !Number.isFinite(p.y))) {
+    throw new Error('Les points de la surface doivent avoir des coordonnées finies (m).');
+  }
+  const pts = s.points;
+  const croissant = pts.every((p, i) => i === 0 || p.x > pts[i - 1].x);
+  const decroissant = pts.every((p, i) => i === 0 || p.x < pts[i - 1].x);
+  if (!croissant && !decroissant) {
+    throw new Error('Les x de la surface doivent être strictement monotones (la surface ne revient pas en arrière).');
+  }
+  return croissant ? pts.slice() : pts.slice().reverse();
+}
+
+function glissementPolyligne(d: DonneesBishop, pts: Point[], n: number, pointMoment?: Point): Glissement | string {
+  const profil = d.profil;
+  const X0 = profil[0].x;
+  const X1 = profil[profil.length - 1].x;
+  const surf = (x: number): number => interpoler(pts, x);
+  const ecartTerrain = (x: number): number => interpoler(profil, x) - surf(x);
+  const xs0 = pts[0].x;
+  const xsN = pts[pts.length - 1].x;
+
+  // Abscisses ou « terrain - surface » est lineaire par morceaux, puis ses racines.
+  const cassures = new Set<number>([xs0, xsN]);
+  for (const p of pts) cassures.add(p.x);
+  for (const p of profil) if (p.x > xs0 && p.x < xsN) cassures.add(p.x);
+  const tri = [...cassures].sort((a, b) => a - b);
+  const bornes = new Set<number>(tri);
+  for (let i = 0; i + 1 < tri.length; i++) {
+    const ga = ecartTerrain(tri[i]);
+    const gb = ecartTerrain(tri[i + 1]);
+    if ((ga > 0 && gb < 0) || (ga < 0 && gb > 0)) bornes.add(tri[i] + ((tri[i + 1] - tri[i]) * ga) / (ga - gb));
+  }
+  const pas = [...bornes].sort((a, b) => a - b);
+  const morceaux: [number, number][] = [];
+  for (let i = 0; i + 1 < pas.length; i++) {
+    if (pas[i + 1] - pas[i] <= EPS) continue;
+    if (ecartTerrain((pas[i] + pas[i + 1]) / 2) > EPS) {
+      const dernier = morceaux[morceaux.length - 1];
+      if (dernier && Math.abs(dernier[1] - pas[i]) <= EPS) dernier[1] = pas[i + 1];
+      else morceaux.push([pas[i], pas[i + 1]]);
+    }
+  }
+  if (morceaux.length === 0) return 'la surface ne coupe pas le terrain';
+  if (morceaux.length > 1) return 'la surface coupe le terrain en plusieurs points';
+  const [xa, xb] = morceaux[0];
+  if (xa <= X0 + EPS || xb >= X1 - EPS) return 'la surface sort du profil';
+
+  // Tranches : les sommets de la surface et du terrain sont des bords, chaque base est un segment.
+  const bords: number[] = [xa];
+  const internes = tri.filter((x) => x > xa + EPS && x < xb - EPS);
+  const jalons = [xa, ...internes, xb];
+  for (let i = 0; i + 1 < jalons.length; i++) {
+    const k = Math.max(1, Math.round((n * (jalons[i + 1] - jalons[i])) / (xb - xa)));
+    for (let m = 1; m <= k; m++) bords.push(jalons[i] + ((jalons[i + 1] - jalons[i]) * m) / k);
+  }
+  const nt = bords.length - 1;
+  const pente = (x: number): number => {
+    for (let i = 0; i + 1 < pts.length; i++) {
+      if (x <= pts[i + 1].x || i + 2 === pts.length) return (pts[i + 1].y - pts[i].y) / (pts[i + 1].x - pts[i].x);
+    }
+    return 0;
+  };
+  const yHaut = Math.max(...profil.map((p) => p.y));
+  return {
+    arc: { xa, xb },
+    n: nt,
+    tranche: (i) => ({ xm: (bords[i] + bords[i + 1]) / 2, b: bords[i + 1] - bords[i] }),
+    trancheDe: (x) => {
+      let i = 0;
+      while (i < nt - 1 && x >= bords[i + 1]) i++;
+      return i;
+    },
+    yBase: surf,
+    alphaBase: (x) => Math.atan(pente(x)),
+    coupeHoriz: (y) => {
+      let meilleur: number | null = null;
+      for (let i = 0; i + 1 < pts.length; i++) {
+        const p = pts[i];
+        const q = pts[i + 1];
+        if (p.y === q.y) continue;
+        const t = (y - p.y) / (q.y - p.y);
+        if (t < 0 || t > 1) continue;
+        const x = p.x + t * (q.x - p.x);
+        if (x < xa - EPS || x > xb + EPS) continue;
+        if (meilleur === null || x > meilleur) meilleur = x;
+      }
+      return meilleur;
+    },
+    coupeAxe: (x0, y0, ux, uy) => {
+      let meilleur: number | null = null;
+      for (let i = 0; i + 1 < pts.length; i++) {
+        const p = pts[i];
+        const q = pts[i + 1];
+        const dx = q.x - p.x;
+        const dy = q.y - p.y;
+        const det = dx * uy - ux * dy;
+        if (Math.abs(det) < 1e-12) continue;
+        const ex = p.x - x0;
+        const ey = p.y - y0;
+        const s = (dx * ey - dy * ex) / det;
+        const t = (ux * ey - uy * ex) / det;
+        if (t < 0 || t > 1) continue;
+        const x = x0 + s * ux;
+        if (x < xa - EPS || x > xb + EPS) continue;
+        if (meilleur === null || s > meilleur) meilleur = s;
+      }
+      return meilleur;
+    },
+    O: pointMoment ?? { x: (xa + xb) / 2, y: yHaut + (xb - xa) },
+  };
+}
+
 interface Preparation {
+  g: Glissement;
   arc: { xa: number; xb: number };
   tranches: Tranche[];
   avertissements: string[];
   sens: 1 | -1;
+  /** Somme motrice des charges calculees le long des bases (kN/m pour une polyligne, moment / R pour un cercle). */
   D: number;
   Wn: number[];
   tanPhi: number[];
@@ -598,16 +780,14 @@ interface Preparation {
   armatures: { y: number; xCoupe: number; T: number }[];
   /** Renforts generaux coupes : resultat, tranche porteuse, composantes de la force retenue. */
   generaux: { res: ForceRenfortGeneral; tranche: number; Tx: number; Ty: number }[];
+  /** Moment des forces des renforts autour du point de moment, positif dans le sens resistant. */
   momentArmatures: number;
   cb: CombinaisonStabilite;
-  c: Cercle;
 }
 
-function preparer(d: DonneesBishop, c: Cercle, n: number): Preparation | { valide: false; motif: string } {
-  const arc = arcSousTerrain(d.profil, c);
-  if (typeof arc === 'string') return { valide: false, motif: arc };
-
-  const b = (arc.xb - arc.xa) / n;
+function preparer(d: DonneesBishop, g: Glissement): Preparation | { valide: false; motif: string } {
+  const n = g.n;
+  const arc = g.arc;
   const avertissements: string[] = [];
   const tranches: Tranche[] = [];
   const couchesBase: CoucheTalus[] = [];
@@ -616,10 +796,10 @@ function preparer(d: DonneesBishop, c: Cercle, n: number): Preparation | { valid
   const avecZones = (d.zones?.length ?? 0) > 0 || (d.regions?.length ?? 0) > 0;
 
   for (let i = 0; i < n; i++) {
-    const xm = arc.xa + (i + 0.5) * b;
+    const { xm, b } = g.tranche(i);
     const ys = interpoler(d.profil, xm);
-    const yb = ordonneeArc(c, xm);
-    const alpha = Math.asin(Math.min(1, Math.max(-1, (xm - c.xc) / c.R)));
+    const yb = g.yBase(xm);
+    const alpha = g.alphaBase(xm);
     const pz = d.piezo ? interpoler(d.piezo, xm) : -Infinity;
     if (pz > ys + EPS) eauAuDessus = true;
     const W = b * (avecZones ? poidsColonneZones(d, xm, yb, ys, pz) : poidsColonne(d.couches, yb, ys, pz));
@@ -695,42 +875,34 @@ function preparer(d: DonneesBishop, c: Cercle, n: number): Preparation | { valid
 
   // Armatures (EN 1997-3:2025, annexe F.3.1) : comptees seulement si sens = +1, avec
   // T = min(Rt ; rpo (x1 - xCoupe)) sans multiplication par gammaG ni gammaQ. Le point de
-  // coupe est a l'arriere du cercle : xCoupe = xc + sqrt(R^2 - (yc - y)^2).
+  // coupe est a l'arriere de la surface (cercle : xc + sqrt(R^2 - (yc - y)^2)).
   const armatures: { y: number; xCoupe: number; T: number }[] = [];
   let momentArmatures = 0;
   if (sens === 1) {
     for (const r of d.renforts ?? []) {
-      if (!(r.y < c.yc)) continue;
-      const dy = c.yc - r.y;
-      if (!(c.R * c.R - dy * dy > 0)) continue;
-      const xCoupe = c.xc + Math.sqrt(c.R * c.R - dy * dy);
+      const xCoupe = g.coupeHoriz(r.y);
+      if (xCoupe === null) continue;
       if (!(r.x0 < xCoupe && xCoupe < r.x1)) continue;
       if (!(arc.xa <= xCoupe && xCoupe <= arc.xb)) continue;
       const Tr = Math.min(r.Rt, r.rpo * (r.x1 - xCoupe));
       armatures.push({ y: r.y, xCoupe, T: Tr });
-      momentArmatures += Tr * dy;
+      momentArmatures += Tr * (g.O.y - r.y);
     }
   }
 
-  // Renforts generaux : le point de coupe est la sortie de l'axe hors du disque (racine la plus
-  // grande), sur l'arc inferieur. La force T tire le massif vers l'interieur, le long de l'axe,
-  // sans multiplication par gammaG ni gammaQ.
+  // Renforts generaux : le point de coupe est la sortie de l'axe hors de la surface (la plus
+  // lointaine). La force T tire le massif vers l'interieur, le long de l'axe, sans
+  // multiplication par gammaG ni gammaQ.
   const generaux: Preparation['generaux'] = [];
   (d.renfortsGeneraux ?? []).forEach((r, indice) => {
     if (r.sens !== sens) return;
     const th = (r.inclinaison * Math.PI) / 180;
     const ux = r.sens * Math.cos(th);
     const uy = -Math.sin(th);
-    const wx = r.x0 - c.xc;
-    const wy = r.y0 - c.yc;
-    const bq = ux * wx + uy * wy;
-    const disc = bq * bq - (wx * wx + wy * wy - c.R * c.R);
-    if (!(disc > 0)) return;
-    const s = -bq + Math.sqrt(disc);
-    if (!(s > 0 && s < r.L)) return;
+    const s = g.coupeAxe(r.x0, r.y0, ux, uy);
+    if (s === null || !(s > 0 && s < r.L)) return;
     const xCoupe = r.x0 + s * ux;
     const yCoupe = r.y0 + s * uy;
-    if (!(yCoupe < c.yc)) return;
     if (!(arc.xa <= xCoupe && xCoupe <= arc.xb)) return;
     const libre = r.longueurLibre ?? 0;
     const Lstable = r.L - Math.max(s, libre);
@@ -741,19 +913,32 @@ function preparer(d: DonneesBishop, c: Cercle, n: number): Preparation | { valid
     const Tr = Math.min(aRupt, aStable, aTete);
     const gouverne: GouverneRenfort =
       aRupt <= aStable && aRupt <= aTete ? 'rupture' : aStable <= aTete ? 'arrachement-stable' : 'arrachement-tete';
-    const tranche = Math.min(n - 1, Math.max(0, Math.floor((xCoupe - arc.xa) / b)));
-    // Moment de la force sur le massif autour du centre, compte positif dans le sens resistant.
-    momentArmatures += sens * ((xCoupe - c.xc) * (Tr * uy) - (yCoupe - c.yc) * (Tr * ux));
+    const tranche = g.trancheDe(xCoupe);
+    // Moment de la force sur le massif autour du point de moment, positif dans le sens resistant.
+    momentArmatures += sens * ((xCoupe - g.O.x) * (Tr * uy) - (yCoupe - g.O.y) * (Tr * ux));
     generaux.push({ res: { indice, xCoupe, yCoupe, T: Tr, gouverne }, tranche, Tx: Tr * Math.cos(th), Ty: Tr * Math.sin(th) });
   });
 
-  return { arc, tranches, avertissements, sens, D, Wn, tanPhi, cd, T, cosA, sinA, armatures, generaux, momentArmatures, cb, c };
+  return { g, arc, tranches, avertissements, sens, D, Wn, tanPhi, cd, T, cosA, sinA, armatures, generaux, momentArmatures, cb };
 }
 
+/**
+ * Analyse d'un cercle, donnees deja verifiees. Bishop simplifie :
+ * F = [sum T_i / m_i(F)] / sum(W_i sin alpha_i), iteree jusqu'a |dF| < 1e-7.
+ * T_i = c_d b + (W_i - u_i b) tan phi_d (drainee) ; T_i = c_u,d b (non drainee).
+ * m_i = cos alpha_i + sens sin alpha_i tan phi_d / F. Les surcharges variables suivent
+ * le sens du glissement : tranche motrice (sin alpha du meme signe que le sens) ou
+ * stabilisatrice (gamma_Q,stb = 0). Mode « effets » (DA1-1, DA2) : gamma_G,dst porte
+ * sur l'effet, le moment moteur net des charges permanentes (poids du sol, action de
+ * source unique), pas tranche par tranche ; le numerateur garde les poids
+ * caracteristiques (EN 1997-1:2004, 2.4.7.3.2 et 11.5.1).
+ */
 function analyser(d: DonneesBishop, c: Cercle, n: number): ResultatCercle {
-  const p = preparer(d, c, n);
+  const gl = glissementCercle(d.profil, c, n);
+  if (typeof gl === 'string') return { valide: false, motif: gl };
+  const p = preparer(d, gl);
   if ('motif' in p) return p;
-  if (d.methode === 'spencer' || d.methode === 'morgenstern-price') return resoudreGLE(d, p);
+  if (d.methode === 'spencer' || d.methode === 'morgenstern-price' || d.methode === 'janbu') return resoudreGLE(d, p);
   const { tranches, avertissements, sens, D, tanPhi, T, cosA, sinA, armatures, momentArmatures, cb } = p;
   // alpha est compte positif dans le sens du glissement (sens * sin alpha, comme dans D).
   const mAlpha = (i: number, F: number): number => cosA[i] + (sens * sinA[i] * tanPhi[i]) / F;
@@ -828,8 +1013,10 @@ const LAMBDA_MAX = 1.5;
 interface BalayageGLE {
   /** Poussee a l'extremite aval (doit s'annuler), kN/m. */
   En: number;
-  /** Somme des capacites de cisaillement de base cap_j (kN/m). */
+  /** Somme ponderee des capacites de cisaillement de base cap_j (kN/m ; poids 1 sur un cercle). */
   somme: number;
+  /** Somme ponderee des normales de base N_j : moment des normales autour du point de moment (0 sur un cercle). */
+  momN: number;
   E: number[];
   N: number[];
   m: number[];
@@ -843,6 +1030,12 @@ interface RepereGLE {
   cos: number[];
   sin: number[];
   tp: number[];
+  /**
+   * Bras de levier des cisaillements de base et des normales autour du point de moment : 1 et 0 sur
+   * un cercle (point de moment = centre, normales concourantes, tout est divise par R).
+   */
+  cw: number[];
+  aw: number[];
   /** c l et u l tan(phi) : K = (cl - ul tp) / F. */
   cl: number[];
   ult: number[];
@@ -861,7 +1054,7 @@ function construireRepere(p: Preparation, fonction: FonctionInterTranches): Repe
   const n = p.tranches.length;
   const idx: number[] = [];
   for (let j = 0; j < n; j++) idx.push(p.sens === 1 ? n - 1 - j : j);
-  const r: RepereGLE = { n, W: [], cos: [], sin: [], tp: [], cl: [], ult: [], ul: [], Tr: new Array(n).fill(0), Ty: new Array(n).fill(0), idx, f: [] };
+  const r: RepereGLE = { n, W: [], cos: [], sin: [], tp: [], cl: [], ult: [], ul: [], cw: [], aw: [], Tr: new Array(n).fill(0), Ty: new Array(n).fill(0), idx, f: [] };
   for (let j = 0; j < n; j++) {
     const i = idx[j];
     const t = p.tranches[i];
@@ -873,12 +1066,22 @@ function construireRepere(p: Preparation, fonction: FonctionInterTranches): Repe
     r.cl.push(p.cd[i] * l);
     r.ul.push(t.u * l);
     r.ult.push(t.u * l * p.tanPhi[i]);
+    if (p.g.cercle) {
+      r.cw.push(1);
+      r.aw.push(0);
+    } else {
+      // Polyligne : moments autour de O de la normale N n (n = (-sin a, cos a)) et du cisaillement
+      // mobilise S sens t (t = (cos a, sin a)) agissant sur le massif, comptes dans le sens resistant.
+      const dx = t.x - p.g.O.x;
+      const dy = t.yBase - p.g.O.y;
+      const sa = Math.sin(t.alpha);
+      r.aw.push(p.sens * (dx * p.cosA[i] + dy * sa));
+      r.cw.push(dx * sa - dy * p.cosA[i]);
+    }
   }
   // Armatures : sens = +1 seulement ; force sur la tranche qui contient le point de coupe.
   for (const a of p.armatures) {
-    const xa = p.arc.xa;
-    const b = p.tranches[0].b;
-    const i = Math.min(n - 1, Math.max(0, Math.floor((a.xCoupe - xa) / b)));
+    const i = p.g.trancheDe(a.xCoupe);
     r.Tr[idx.indexOf(i)] += a.T;
   }
   // Renforts generaux : composante horizontale (vers l'amont du glissement) et composante
@@ -888,8 +1091,14 @@ function construireRepere(p: Preparation, fonction: FonctionInterTranches): Repe
     r.Tr[j] += g.Tx;
     r.Ty[j] += g.Ty;
   }
+  // Position de l'interface k le long du glissement : k / n pour des tranches egales (cercle),
+  // fraction cumulee des largeurs pour une polyligne.
+  const total = p.tranches.reduce((a, t) => a + t.b, 0);
+  let cumul = 0;
   for (let k = 0; k <= n; k++) {
-    r.f.push(k === 0 || k === n ? 0 : fonction === 'constante' ? 1 : Math.sin((Math.PI * k) / n));
+    if (k > 0) cumul += p.tranches[idx[k - 1]].b;
+    const pos = p.g.cercle ? k / n : cumul / total;
+    r.f.push(k === 0 || k === n ? 0 : fonction === 'constante' ? 1 : Math.sin(p.g.cercle ? (Math.PI * k) / n : Math.PI * pos));
   }
   return r;
 }
@@ -904,6 +1113,7 @@ function balayer(r: RepereGLE, F: number, lambda: number): BalayageGLE | null {
   const N: number[] = [];
   const m: number[] = [];
   let somme = 0;
+  let momN = 0;
   let borne = false;
   let e = 0;
   for (let j = 0; j < n; j++) {
@@ -922,13 +1132,14 @@ function balayer(r: RepereGLE, F: number, lambda: number): BalayageGLE | null {
     const eNew = rhs / den;
     const Nj = (Wj + Xj - muN * eNew - K * r.sin[j]) / mc;
     if (!Number.isFinite(eNew) || !Number.isFinite(Nj)) return null;
-    somme += r.cl[j] + Math.max(0, Nj - r.ul[j]) * r.tp[j];
+    somme += r.cw[j] * (r.cl[j] + Math.max(0, Nj - r.ul[j]) * r.tp[j]);
+    momN += r.aw[j] * Nj;
     N.push(Nj);
     m.push(mc);
     E.push(eNew);
     e = eNew;
   }
-  return { En: e, somme, E, N, m, borne };
+  return { En: e, somme, momN, E, N, m, borne };
 }
 
 /** F_m(lambda) : point fixe F = (somme cap + moment des armatures / R) / D. */
@@ -937,7 +1148,7 @@ function facteurMoments(r: RepereGLE, Dc: number, mArm: number, lambda: number, 
   for (let it = 0; it < ITERATIONS_MAX; it++) {
     const b = balayer(r, F, lambda);
     if (!b) return null;
-    const Fn = (b.somme + mArm) / Dc;
+    const Fn = (b.somme + mArm) / (Dc - b.momN);
     if (!Number.isFinite(Fn) || Fn <= 0) return null;
     if (Math.abs(Fn - F) < 1e-12 * Fn) return Fn;
     F = Fn;
@@ -978,7 +1189,15 @@ function parametresGLE(p: Preparation): { r: (f: FonctionInterTranches) => Reper
   let Dc = 0;
   for (let i = 0; i < p.tranches.length; i++) Dc += p.Wn[i] * p.sens * p.sinA[i];
   if (!(Dc > 0)) return null;
-  return { r: (f) => construireRepere(p, f), Dc, rho: p.D / Dc, mArm: p.momentArmatures / p.c.R };
+  const rho = p.D / Dc;
+  const R = p.g.cercle?.R;
+  if (R === undefined) {
+    // Polyligne : moment des poids autour du point de moment (de signe quelconque).
+    let Dm = 0;
+    for (let i = 0; i < p.tranches.length; i++) Dm += p.Wn[i] * p.sens * (p.tranches[i].x - p.g.O.x);
+    return { r: (f) => construireRepere(p, f), Dc: Dm, rho, mArm: p.momentArmatures };
+  }
+  return { r: (f) => construireRepere(p, f), Dc, rho, mArm: p.momentArmatures / R };
 }
 
 function fonctionDe(d: DonneesBishop): FonctionInterTranches {
@@ -998,7 +1217,9 @@ export function facteursGLE(
 ): { Fm: number; Ff: number } | null {
   const n = verifierDonnees(d);
   verifierCercle(c);
-  const p = preparer(d, c, n);
+  const gl = glissementCercle(d.profil, c, n);
+  if (typeof gl === 'string') return null;
+  const p = preparer(d, gl);
   if ('motif' in p) return null;
   const g = parametresGLE(p);
   if (!g) return null;
@@ -1015,7 +1236,55 @@ function resoudreGLE(d: DonneesBishop, p: Preparation): ResultatCercle {
   if (!g) return { valide: false, motif: 'moment moteur nul ou négatif dans le sens du glissement' };
   const fonction = fonctionDe(d);
   const r = g.r(fonction);
-  const nom = d.methode === 'spencer' ? 'Spencer' : 'Morgenstern-Price';
+  const nom = d.methode === 'spencer' ? 'Spencer' : d.methode === 'janbu' ? 'Janbu' : 'Morgenstern-Price';
+
+  /** Controles a la solution, puis resultat : Fs est le facteur (echelle des moments) de la solution. */
+  const terminer = (Fs: number, lambda: number, Fm: number | null, Ff: number): ResultatCercle => {
+    const F = Fs / g.rho;
+    const bal = balayer(r, Fs, lambda);
+    if (!bal || !Number.isFinite(F) || F <= 0) return { valide: false, motif: `${nom} : F non physique` };
+
+    const avertissements = [...p.avertissements];
+    const Emax = Math.max(...bal.E);
+    // Sans poussee (E nul a la precision pres, talus infini) : rien a controler.
+    const sansPoussee = Math.max(Emax, -Math.min(...bal.E)) <= 1e-9 * r.W.reduce((a, w) => a + Math.abs(w), 0);
+    if (!(Emax > 0) && !sansPoussee) {
+      return { valide: false, motif: `${nom} : poussées inter-tranches de signe aberrant (aucune compression)` };
+    }
+    if (!sansPoussee && bal.E.some((e) => e < -1e-6 * Emax)) {
+      avertissements.push("poussée inter-tranches négative (traction) sur une partie de l'arc");
+    }
+    if (bal.borne) avertissements.push('m_α borné à 0,2 : sortie de glissement raide');
+    if (bal.N.some((Nj, j) => Nj - r.ul[j] < 0)) {
+      avertissements.push('pression interstitielle supérieure à la contrainte normale sur une tranche');
+    }
+    for (let j = 0; j < r.n; j++) p.tranches[r.idx[j]].mAlpha = bal.m[j];
+
+    return {
+      valide: true,
+      F,
+      taux: p.cb.gRe.valeur / F,
+      sens: p.sens,
+      momentMoteur: p.g.cercle ? p.D * p.g.cercle.R : p.D,
+      tranches: p.tranches,
+      avertissements,
+      renforts: p.armatures,
+      renfortsGeneraux: p.generaux.map((g) => g.res),
+      methode: d.methode as MethodeStabilite,
+      lambda,
+      Fm,
+      Ff,
+    };
+  };
+
+  // Janbu simplifie : equilibre des forces seul (E_n = 0), forces inter-tranches verticales
+  // nulles (lambda = 0), sans facteur de correction f0.
+  if (d.methode === 'janbu') {
+    const F0 = facteurMoments(r, g.Dc, g.mArm, 0, 1) ?? 1;
+    const Fj = facteurForces(r, 0, F0);
+    if (Fj === null) return { valide: false, motif: "Janbu : non-convergence de l'équilibre des forces" };
+    return terminer(Fj, 0, null, Fj / g.rho);
+  }
 
   let Fcache = 1;
   const h = (lambda: number): { Fm: number; Ff: number } | null => {
@@ -1101,39 +1370,7 @@ function resoudreGLE(d: DonneesBishop, p: Preparation): ResultatCercle {
 
   const fin = h(lambda);
   if (!fin) return { valide: false, motif: `${nom} : non-convergence au λ retenu` };
-  const F = fin.Fm / g.rho;
-  const bal = balayer(r, fin.Fm, lambda);
-  if (!bal || !Number.isFinite(F) || F <= 0) return { valide: false, motif: `${nom} : F non physique` };
-
-  const avertissements = [...p.avertissements];
-  const Emax = Math.max(...bal.E);
-  if (!(Emax > 0)) {
-    return { valide: false, motif: `${nom} : poussées inter-tranches de signe aberrant (aucune compression)` };
-  }
-  if (bal.E.some((e) => e < -1e-6 * Emax)) {
-    avertissements.push('poussée inter-tranches négative (traction) sur une partie de l\'arc');
-  }
-  if (bal.borne) avertissements.push('m_α borné à 0,2 : sortie de glissement raide');
-  if (bal.N.some((Nj, j) => Nj - r.ul[j] < 0)) {
-    avertissements.push('pression interstitielle supérieure à la contrainte normale sur une tranche');
-  }
-  for (let j = 0; j < r.n; j++) p.tranches[r.idx[j]].mAlpha = bal.m[j];
-
-  return {
-    valide: true,
-    F,
-    taux: p.cb.gRe.valeur / F,
-    sens: p.sens,
-    momentMoteur: p.D * p.c.R,
-    tranches: p.tranches,
-    avertissements,
-    renforts: p.armatures,
-    renfortsGeneraux: p.generaux.map((g) => g.res),
-    methode: d.methode as MethodeStabilite,
-    lambda,
-    Fm: fin.Fm / g.rho,
-    Ff: fin.Ff / g.rho,
-  };
+  return terminer(fin.Fm, lambda, fin.Fm / g.rho, fin.Ff / g.rho);
 }
 
 /**
@@ -1146,6 +1383,292 @@ export function analyserCercle(d: DonneesBishop, c: Cercle): ResultatCercle {
   const n = verifierDonnees(d);
   verifierCercle(c);
   return analyser(d, c, n);
+}
+
+// ---------------------------------------------------------------------------------------------
+// Surfaces de glissement non circulaires (polylignes) : meme preparation des tranches que les
+// cercles (base de tranche = segment de la surface), equilibre limite general ou Janbu simplifie.
+// L'equilibre des moments est ecrit autour d'un point O quelconque ; a la solution (F_m = F_f,
+// E_n = 0, X_n = 0) l'ensemble des forces est en equilibre, donc F ne depend pas de O.
+// Janbu simplifie : equilibre des forces seul, sans facteur de correction f0, forces
+// inter-tranches verticales nulles ; il sous-estime en general F par rapport a Spencer.
+// ---------------------------------------------------------------------------------------------
+
+const MSG_BISHOP_POLYLIGNE =
+  'Bishop simplifié suppose un cercle : choisir « spencer », « morgenstern-price » ou « janbu » pour une surface polyligne.';
+
+function analyserPolyligne(d: DonneesBishop, pts: Point[], n: number, pointMoment?: Point): ResultatCercle {
+  const gl = glissementPolyligne(d, pts, n, pointMoment);
+  if (typeof gl === 'string') return { valide: false, motif: gl };
+  const p = preparer(d, gl);
+  if ('motif' in p) return p;
+  return resoudreGLE(d, p);
+}
+
+/**
+ * Stabilite d'une surface polyligne : meme resultat que analyserCercle, sans centre. La methode
+ * (spencer, morgenstern-price, janbu) est obligatoire : Bishop simplifie est refuse. Un point
+ * extreme sous le terrain limite la masse par la verticale en ce point. Option : point de moments.
+ * Leve sur une saisie incoherente, rend { valide: false, motif } pour une surface sans arc valable.
+ */
+export function analyserSurface(d: DonneesBishop, s: SurfacePolyligne, o: OptionsSurface = {}): ResultatCercle {
+  const n = verifierDonnees(d);
+  if (d.methode === undefined || d.methode === 'bishop') throw new Error(MSG_BISHOP_POLYLIGNE);
+  const pts = verifierSurface(s);
+  const O = o.pointMoment;
+  if (O !== undefined && !(Number.isFinite(O.x) && Number.isFinite(O.y))) {
+    throw new Error('Le point de moment doit avoir des coordonnées finies (m).');
+  }
+  return analyserPolyligne(d, pts, n, O);
+}
+
+/** Generateur pseudo-aleatoire a graine (mulberry32), deterministe. */
+function aleatoire(graine: number): () => number {
+  let a = graine >>> 0;
+  return () => {
+    a = (a + 0x6d2b79f5) >>> 0;
+    let t = a;
+    t = Math.imul(t ^ (t >>> 15), t | 1);
+    t ^= t + Math.imul(t ^ (t >>> 7), t | 61);
+    return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+  };
+}
+
+function verifierPlages(r: { xEntree: [number, number]; xSortie: [number, number] }, d: DonneesBishop): void {
+  const X0 = d.profil[0].x;
+  const X1 = d.profil[d.profil.length - 1].x;
+  for (const [nom, pl] of [['d\'entrée', r.xEntree], ['de sortie', r.xSortie]] as const) {
+    if (!pl || !(Number.isFinite(pl[0]) && Number.isFinite(pl[1])) || !(pl[0] <= pl[1])) {
+      throw new Error(`La plage ${nom} doit être [xmin ; xmax] avec xmin ≤ xmax (m).`);
+    }
+    if (!(pl[0] > X0 && pl[1] < X1)) throw new Error(`La plage ${nom} doit être dans l'emprise du profil (m).`);
+  }
+  if (r.xEntree[1] >= r.xSortie[0] && r.xSortie[1] >= r.xEntree[0]) {
+    throw new Error('Les plages d\'entrée et de sortie ne doivent pas se recouvrir.');
+  }
+}
+
+const lineaire = (a: number, b: number, k: number, n: number): number => (n <= 1 ? (a + b) / 2 : a + ((b - a) * k) / (n - 1));
+
+export interface RechercheBlocs {
+  /** Plages d'abscisses de l'entree (amont) et de la sortie ; les points sont pris sur le terrain. */
+  xEntree: [number, number];
+  xSortie: [number, number];
+  /** Nombre de points d'entree et de sortie essayes au depart, defaut 5. */
+  nEntree?: number;
+  nSortie?: number;
+  /** Nombre de segments, 2 ou 3 (defaut 2) ; points intermediaires cherches par perturbations aleatoires. */
+  segments?: 2 | 3;
+  /** Graine du generateur pseudo-aleatoire, defaut 1 : meme graine, meme resultat. */
+  graine?: number;
+  /** Nombre de perturbations apres le bloc initial, defaut 300 ; 0 : on rend le meilleur bloc de depart. */
+  iterations?: number;
+}
+
+/**
+ * Recherche de blocs polylignes : blocs de depart (entree, sortie, profondeur du ou des sommets
+ * intermediaires), puis perturbations aleatoires a graine fixe, acceptees seulement si F baisse :
+ * le resultat n'est jamais pire que le meilleur bloc de depart. Methode de d.methode, a defaut
+ * Spencer. Rend le bloc critique, sa surface et le nombre de surfaces essayees.
+ */
+export function rechercherBlocs(
+  d: DonneesBishop,
+  r: RechercheBlocs
+): { critique: ResultatCercle; surface: SurfacePolyligne; essais: number } {
+  const n = verifierDonnees(d);
+  verifierPlages(r, d);
+  const segments = r.segments ?? 2;
+  if (segments !== 2 && segments !== 3) throw new Error('Le nombre de segments d\'un bloc doit être 2 ou 3.');
+  const nE = r.nEntree ?? 5;
+  const nS = r.nSortie ?? 5;
+  const iterations = r.iterations ?? 300;
+  if (!Number.isInteger(nE) || !Number.isInteger(nS) || nE < 1 || nS < 1) {
+    throw new Error('Les nombres de points d\'entrée et de sortie doivent être des entiers au moins égaux à 1.');
+  }
+  if (!Number.isInteger(iterations) || iterations < 0) throw new Error('Le nombre d\'itérations doit être un entier positif ou nul.');
+  const dm: DonneesBishop = d.methode === undefined || d.methode === 'bishop' ? { ...d, methode: 'spencer' } : d;
+  const terrain = (x: number): number => interpoler(d.profil, x);
+  const rnd = aleatoire(r.graine ?? 1);
+
+  let essais = 0;
+  const monotone = (pts: Point[]): boolean => {
+    const asc = pts.every((p, i) => i === 0 || p.x > pts[i - 1].x);
+    const desc = pts.every((p, i) => i === 0 || p.x < pts[i - 1].x);
+    return asc || desc;
+  };
+  const evaluer = (pts: Point[]): Extract<ResultatCercle, { valide: true }> | null => {
+    if (!monotone(pts)) return null;
+    // Sommets intermediaires sous le terrain, sinon la surface ne serait plus celle qu'on cherche.
+    for (let i = 1; i < pts.length - 1; i++) if (!(pts[i].y < terrain(pts[i].x) - 1e-6)) return null;
+    essais++;
+    const res = analyserPolyligne(dm, pts.slice().sort((a, b) => a.x - b.x), n);
+    return res.valide ? res : null;
+  };
+  const sommets = (e: Point, s: Point, f: number): Point[] => {
+    // Sommets intermediaires a la profondeur f . corde sous la corde, sur 1 ou 2 tiers.
+    const L = Math.hypot(s.x - e.x, s.y - e.y);
+    const tiers = segments === 2 ? [0.5] : [1 / 3, 2 / 3];
+    const mids = tiers.map((t) => ({ x: e.x + (s.x - e.x) * t, y: e.y + (s.y - e.y) * t - f * L * (segments === 2 ? 1 : 0.8) }));
+    return [e, ...mids, s];
+  };
+
+  // 1. Blocs de depart.
+  let meilleur: { pts: Point[]; F: number } | null = null;
+  let premier: Point[] | null = null;
+  for (let i = 0; i < nE; i++) {
+    const xe = lineaire(r.xEntree[0], r.xEntree[1], i, nE);
+    const e = { x: xe, y: terrain(xe) };
+    for (let j = 0; j < nS; j++) {
+      const xs = lineaire(r.xSortie[0], r.xSortie[1], j, nS);
+      const s = { x: xs, y: terrain(xs) };
+      for (const f of [0.1, 0.2, 0.35]) {
+        const pts = sommets(e, s, f);
+        premier = premier ?? pts;
+        const res = evaluer(pts);
+        if (res && (meilleur === null || res.F < meilleur.F)) meilleur = { pts, F: res.F };
+      }
+    }
+  }
+  if (meilleur === null) {
+    return {
+      critique: { valide: false, motif: 'aucun bloc de départ valide dans les plages données' },
+      surface: { points: (premier as Point[]).map((p) => ({ ...p })) },
+      essais,
+    };
+  }
+
+  // 2. Perturbations : sommets intermediaires, parfois entree et sortie le long du terrain.
+  let courant = meilleur;
+  for (let it = 0; it < iterations; it++) {
+    const echelle = 0.25 * (1 - it / iterations) + 0.02;
+    const pts = courant.pts.map((p) => ({ ...p }));
+    const L = Math.hypot(pts[pts.length - 1].x - pts[0].x, pts[pts.length - 1].y - pts[0].y);
+    for (let i = 1; i < pts.length - 1; i++) {
+      pts[i].x += (rnd() * 2 - 1) * echelle * L;
+      pts[i].y += (rnd() * 2 - 1) * echelle * L;
+    }
+    if (rnd() < 0.3) {
+      const xe = Math.min(r.xEntree[1], Math.max(r.xEntree[0], pts[0].x + (rnd() * 2 - 1) * echelle * (r.xEntree[1] - r.xEntree[0])));
+      pts[0] = { x: xe, y: terrain(xe) };
+    }
+    if (rnd() < 0.3) {
+      const k = pts.length - 1;
+      const xs = Math.min(r.xSortie[1], Math.max(r.xSortie[0], pts[k].x + (rnd() * 2 - 1) * echelle * (r.xSortie[1] - r.xSortie[0])));
+      pts[k] = { x: xs, y: terrain(xs) };
+    }
+    const res = evaluer(pts);
+    if (res && res.F < courant.F - 1e-12) courant = { pts, F: res.F };
+  }
+
+  const critique = analyserPolyligne(dm, courant.pts.slice().sort((a, b) => a.x - b.x), n);
+  return { critique, surface: { points: courant.pts }, essais };
+}
+
+export interface RechercheEntreeSortie {
+  /** Plages d'abscisses de l'entree et de la sortie, points pris sur le terrain. */
+  xEntree: [number, number];
+  xSortie: [number, number];
+  /** Nombre de points d'entree et de sortie par plage, defaut 9. */
+  n?: number;
+  /** Nombre de rayons essayes par couple de points, defaut 8. */
+  rayons?: number;
+  /** Appele pour chaque cercle essaye, avec ses deux points d'entree et de sortie (verification, trace). */
+  observer?: (c: Cercle, entree: Point, sortie: Point) => void;
+}
+
+export type ResultatEntreeSortie = ResultatCercle & { cercle: Cercle | null; essais: number };
+
+/**
+ * Recherche entree-sortie : cercles qui passent exactement par un point d'entree et un point de
+ * sortie pris sur le terrain (centre sur la mediatrice, au-dessus de la corde), pour plusieurs
+ * rayons ; puis raffinement par motifs sur (entree, sortie, rayon). Methode de d.methode (Bishop
+ * par defaut). Rend le resultat du meilleur cercle, avec ce cercle, ou { valide: false } si aucun
+ * ne convient.
+ */
+export function rechercherEntreeSortie(d: DonneesBishop, r: RechercheEntreeSortie): ResultatEntreeSortie {
+  const nt = verifierDonnees(d);
+  verifierPlages(r, d);
+  const nPts = r.n ?? 9;
+  const nRay = r.rayons ?? 8;
+  if (!Number.isInteger(nPts) || !Number.isInteger(nRay) || nPts < 1 || nRay < 1) {
+    throw new Error('Les nombres de points et de rayons doivent être des entiers au moins égaux à 1.');
+  }
+  const yBas = Math.min(...d.profil.map((p) => p.y));
+  const yHaut = Math.max(...d.profil.map((p) => p.y));
+  const H = Math.max(yHaut - yBas, (d.profil[d.profil.length - 1].x - d.profil[0].x) / 10, 1);
+  const coteLimite = Math.max(d.couches[d.couches.length - 1].base, yBas - 3 * H);
+  const terrain = (x: number): number => interpoler(d.profil, x);
+
+  let essais = 0;
+  /** Cercle de corde [e ; s] dont le centre est a h . L au-dessus de la corde. */
+  const cercle = (xe: number, xs: number, h: number): Cercle | null => {
+    const e = { x: xe, y: terrain(xe) };
+    const s = { x: xs, y: terrain(xs) };
+    const L = Math.hypot(s.x - e.x, s.y - e.y);
+    if (!(L > EPS) || !(h > 0)) return null;
+    let nx = -(s.y - e.y) / L;
+    let ny = (s.x - e.x) / L;
+    if (ny < 0) {
+      nx = -nx;
+      ny = -ny;
+    }
+    const dec = h * L;
+    const xc = (e.x + s.x) / 2 + nx * dec;
+    const yc = (e.y + s.y) / 2 + ny * dec;
+    return { xc, yc, R: Math.hypot(e.x - xc, e.y - yc) };
+  };
+  let meilleur: { xe: number; xs: number; h: number; F: number } | null = null;
+  const essayer = (xe: number, xs: number, h: number): number | null => {
+    if (xe < r.xEntree[0] || xe > r.xEntree[1] || xs < r.xSortie[0] || xs > r.xSortie[1]) return null;
+    const c = cercle(xe, xs, h);
+    if (!c || c.yc - c.R < coteLimite - EPS) return null;
+    r.observer?.(c, { x: xe, y: terrain(xe) }, { x: xs, y: terrain(xs) });
+    essais++;
+    const res = analyser(d, c, nt);
+    if (!res.valide) return null;
+    if (meilleur === null || res.F < meilleur.F) meilleur = { xe, xs, h, F: res.F };
+    return res.F;
+  };
+
+  // 1. Couples de points et rayons : h = decalage du centre / corde, de 0,05 a 1,5 (progression geometrique).
+  for (let i = 0; i < nPts; i++) {
+    const xe = lineaire(r.xEntree[0], r.xEntree[1], i, nPts);
+    for (let j = 0; j < nPts; j++) {
+      const xs = lineaire(r.xSortie[0], r.xSortie[1], j, nPts);
+      for (let k = 0; k < nRay; k++) {
+        const h = nRay === 1 ? 0.4 : 0.05 * Math.pow(30, k / (nRay - 1));
+        essayer(xe, xs, h);
+      }
+    }
+  }
+  if (meilleur === null) {
+    return { valide: false, motif: 'aucun cercle valide entre les plages d\'entrée et de sortie', cercle: null, essais };
+  }
+
+  // 2. Raffinement par motifs depuis le meilleur couple.
+  let cur = meilleur as { xe: number; xs: number; h: number; F: number };
+  let pe = Math.max(r.xEntree[1] - r.xEntree[0], 1) / 4;
+  let ps = Math.max(r.xSortie[1] - r.xSortie[0], 1) / 4;
+  let ph = 0.1;
+  for (let coups = 0; pe > 0.02 && coups < 400;) {
+    let mieux = false;
+    for (const [de, ds, dh] of [[1, 0, 0], [-1, 0, 0], [0, 1, 0], [0, -1, 0], [0, 0, 1], [0, 0, -1]]) {
+      const F = essayer(cur.xe + de * pe, cur.xs + ds * ps, cur.h + dh * ph);
+      if (F !== null && F < cur.F - 1e-6) {
+        cur = { xe: cur.xe + de * pe, xs: cur.xs + ds * ps, h: cur.h + dh * ph, F };
+        mieux = true;
+        coups++;
+      }
+    }
+    if (!mieux) {
+      pe /= 2;
+      ps /= 2;
+      ph /= 2;
+    }
+  }
+  const c = cercle(cur.xe, cur.xs, cur.h) as Cercle;
+  const res = analyser(d, c, nt);
+  return { ...res, cercle: c, essais };
 }
 
 /**

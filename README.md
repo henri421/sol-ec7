@@ -31,6 +31,7 @@ l'importent.
   polygones (limites inclinées, lentilles) prioritaires sur les zones et les couches horizontales.
   Option `methode` : `'spencer'` ou `'morgenstern-price'` (`fonction` : `'constante'` ou `'demi-sinus'`) en équilibre limite général (Fredlund et Krahn 1977), forces et moments, armatures comprises ; sans `methode`, Bishop inchangé.
   Option `renfortsGeneraux` : renforts inclinés (géosynthétique, clou, tirant) avec rupture, arrachement de part et d'autre de la surface, résistance en tête et longueur libre ; force retenue et élément qui gouverne rendus par renfort (`renfortsGeneraux` du résultat), dans Bishop comme dans Spencer et Morgenstern-Price.
+  Surfaces non circulaires : `analyserSurface` (polyligne ; Spencer, Morgenstern-Price ou `'janbu'`, Janbu simplifié sans facteur f0, moments autour d'un point quelconque), `rechercherBlocs` (blocs de 2 ou 3 segments, perturbations à graine fixe) et `rechercherEntreeSortie` (cercles par deux points du terrain) ; Bishop est refusé sur polyligne.
 
 Unités : m, kN, kPa, kN/m³ ; angles en radians.
 
