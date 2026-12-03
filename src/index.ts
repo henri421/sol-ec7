@@ -6,3 +6,4 @@ export * from './portance';
 export * from './tassement';
 export * from './stabilite';
 export * from './poussee';
+export * from './eab';
