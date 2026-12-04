@@ -233,6 +233,36 @@ describe('pousseeMinimale : EAB R 4, paragraphes 3 et 4', () => {
     expect(r.points[r.points.length - 1].e).toBeCloseTo(0.217443 * 72 + 10, 3);
   });
 
+  it('non drainee sous la nappe : contraintes effectives, eau a part (EAB R 94 et R 95, 3)', () => {
+    // 04/12/2026. Argile c_u = 30, gamma = gamma_sat = 18, nappe en surface : sigma'_v = 8 z, u = 10 z.
+    // Classique EAB : e_a = max(sigma'_v - 2 c_u, 0) = 0 sur 4 m (8 z < 60) : E = 0.
+    // Minimale : K_a(40°) sigma'_v ; E = 0,217443 x 8 x 4² / 2 = 13,916 : retenue. Ordonnee au pied :
+    // 0,217443 x 32 + 40 (eau comptee dans e, comme le diagramme non draine) = 46,958, jamais sous l'eau seule.
+    const d: DonneesDiagramme = {
+      H: 4,
+      couches: [{ h: 4, gamma: 18, gammaSat: 18, drainage: 'non_draine', cu: 30 }],
+      zw: 0,
+      mode: 'actif',
+      methode: 'rankine',
+    };
+    const r = pousseeMinimale(d, 40 * D);
+    expect(r.couches[0].Eclassique).toBeCloseTo(0, 6);
+    expect(r.couches[0].Eminimale).toBeCloseTo(13.916, 2);
+    expect(r.couches[0].retenue).toBe('minimale');
+    expect(r.points[r.points.length - 1].e).toBeCloseTo(0.217443 * 32 + 40, 3);
+    // c_u = 5 : E_classique = int de 1,25 a 4 de (8 z - 10) = 30,25 > 13,916 : classique retenue,
+    // e = max(8 z - 10, 0) + 10 z ; a 4 m : 62 ; a 1 m : 10 (l'eau, la terre etant nulle).
+    const c = pousseeMinimale({ ...d, couches: [{ h: 4, gamma: 18, gammaSat: 18, drainage: 'non_draine', cu: 5 }] }, 40 * D);
+    expect(c.couches[0].Eclassique).toBeCloseTo(30.25, 2);
+    expect(c.couches[0].retenue).toBe('classique');
+    expect(c.points[c.points.length - 1].e).toBeCloseTo(62, 6);
+    const e1 = c.points.find((p) => Math.abs(p.z - 1) < 1e-9);
+    const avant = c.points.filter((p) => p.z <= 1).pop()!;
+    const apres = c.points.find((p) => p.z >= 1)!;
+    const a1 = e1 ? e1.e : avant.e + ((apres.e - avant.e) * (1 - avant.z)) / (apres.z - avant.z);
+    expect(a1).toBeCloseTo(10, 6);
+  });
+
   it('surcharge : comparaison sans elle, puis ajoutee avec K_a(phi_k) (R 6, 4)', () => {
     // Minimale retenue (c = 20) : au pied, K_a(40°) x 120 + K_a(25°) x 10 = 26,093 + 4,0586.
     const m = pousseeMinimale({ ...argile(20, 25), q: 10 }, 40 * D);

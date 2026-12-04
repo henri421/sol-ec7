@@ -13,7 +13,7 @@
  * la figure donne sont marquees `luSurFigure` : l'application les signale et les laisse modifiables.
  */
 
-import { diagrammePression, type DonneesDiagramme, type PointDiagramme } from './poussee';
+import { diagrammePression, kNonDraine, type DonneesDiagramme, type PointDiagramme } from './poussee';
 
 const EPS = 1e-9;
 
@@ -236,7 +236,8 @@ const aireSegments = (s: Segment[]): number => s.reduce((t, g) => t + ((g.a.e + 
  * grande gouverne, couche par couche (R 4, 4 b). Couche sans cohesion : la classique (R 4, 4 a).
  * Surcharge repartie q : hors de la comparaison (R 4 porte sur le poids propre et la cohesion), puis
  * ajoutee avec le coefficient de phi_k, sans compensation par les tractions (R 6, 4) ; K = 1 en non drainee.
- * Couche non drainee : K(phi_eq) x sigma_v,tot, delta nul, comme le moteur des parois.
+ * Couche non drainee : contraintes effectives, eau a part (EAB R 94 et R 95, 3) : classique max(sigma'_v - K c_u, 0),
+ * minimale K(phi_eq) sigma'_v, delta nul ; l'eau u est ajoutee a l'ordonnee retenue (convention du diagramme non draine).
  */
 export function pousseeMinimale(d: DonneesDiagramme, phiEq: number): ResultatMinimale {
   if (d.mode !== 'actif') throw new Error('Poussée minimale : en poussée active seulement.');
@@ -270,7 +271,8 @@ export function pousseeMinimale(d: DonneesDiagramme, phiEq: number): ResultatMin
   });
   const segC = segmentsParCouche(classique.points, bornes, (p) => p.eh);
   const segE = segmentsParCouche(eq.points, bornes, (p) => p.eh);
-  const segU = segmentsParCouche(classique.points, bornes, (p) => p.sv + p.u);
+  const segS = segmentsParCouche(classique.points, bornes, (p) => p.sv);
+  const segW = segmentsParCouche(classique.points, bornes, (p) => p.u);
   const segQ1 = avecQ ? segmentsParCouche(avecQ.points, bornes, (p) => p.eh) : bornes.map(() => [] as Segment[]);
   const segQ0 = sansQ ? segmentsParCouche(sansQ.points, bornes, (p) => p.eh) : bornes.map(() => [] as Segment[]);
   const valeur = (segs: Segment[], zz: number): number => {
@@ -282,14 +284,43 @@ export function pousseeMinimale(d: DonneesDiagramme, phiEq: number): ResultatMin
   const couches: MinimaleCouche[] = [];
   const points: PointPression[] = [];
   d.couches.forEach((c, i) => {
-    const Ec = aireSegments(segC[i]);
+    let Ec: number;
+    let Em: number;
     let segMin: Segment[];
+    let segCl: Segment[];
     if (c.drainage === 'non_draine') {
       const K = eq.K[i] as number;
-      segMin = segU[i].map((g) => ({ a: { z: g.a.z, e: K * g.a.e }, b: { z: g.b.z, e: K * g.b.e } }));
-    } else segMin = segE[i];
+      const kcu = kNonDraine(c.adherence ?? 0) * c.cu;
+      // Terre seule (effective), coupee la ou sigma'_v - K c_u change de signe ; l'eau ajoutee ensuite.
+      const terreCl: Segment[] = [];
+      const terreMin: Segment[] = [];
+      const eau: Segment[] = [];
+      segS[i].forEach((g, k) => {
+        const w = segW[i][k];
+        const zs = [g.a.z, g.b.z];
+        const fa = g.a.e - kcu;
+        const fb = g.b.e - kcu;
+        if (fa * fb < 0) zs.splice(1, 0, g.a.z + ((g.b.z - g.a.z) * -fa) / (fb - fa));
+        const val = (h: Segment, zz: number): number => (h.b.z > h.a.z ? h.a.e + ((h.b.e - h.a.e) * (zz - h.a.z)) / (h.b.z - h.a.z) : h.a.e);
+        for (let m = 0; m + 1 < zs.length; m += 1) {
+          const [z0, z1] = [zs[m], zs[m + 1]];
+          terreCl.push({ a: { z: z0, e: Math.max(val(g, z0) - kcu, 0) }, b: { z: z1, e: Math.max(val(g, z1) - kcu, 0) } });
+          terreMin.push({ a: { z: z0, e: K * val(g, z0) }, b: { z: z1, e: K * val(g, z1) } });
+          eau.push({ a: { z: z0, e: val(w, z0) }, b: { z: z1, e: val(w, z1) } });
+        }
+      });
+      Ec = aireSegments(terreCl);
+      Em = aireSegments(terreMin);
+      const plusEau = (t: Segment[]): Segment[] => t.map((g, k) => ({ a: { z: g.a.z, e: g.a.e + eau[k].a.e }, b: { z: g.b.z, e: g.b.e + eau[k].b.e } }));
+      segCl = plusEau(terreCl);
+      segMin = plusEau(terreMin);
+    } else {
+      Ec = aireSegments(segC[i]);
+      segCl = segC[i];
+      segMin = segE[i];
+      Em = c.c > 0 ? aireSegments(segMin) : Ec;
+    }
     const coherente = c.drainage === 'non_draine' || c.c > 0;
-    const Em = coherente ? aireSegments(segMin) : Ec;
     const retenue = !coherente ? 'sans-objet' : Em > Ec ? 'minimale' : 'classique';
     couches.push({ couche: i, Eclassique: Ec, Eminimale: Em, retenue });
     const surcharge = (zz: number): number => {
@@ -297,7 +328,7 @@ export function pousseeMinimale(d: DonneesDiagramme, phiEq: number): ResultatMin
       if (c.drainage === 'non_draine') return q;
       return valeur(segQ1[i], zz) - valeur(segQ0[i], zz);
     };
-    for (const g of retenue === 'minimale' ? segMin : segC[i]) {
+    for (const g of retenue === 'minimale' ? segMin : segCl) {
       const a = { z: g.a.z, e: g.a.e + surcharge(g.a.z) };
       const b = { z: g.b.z, e: g.b.e + surcharge(g.b.z) };
       const der = points[points.length - 1];
@@ -305,7 +336,7 @@ export function pousseeMinimale(d: DonneesDiagramme, phiEq: number): ResultatMin
       points.push(b);
     }
   });
-  return { points, couches, phiEq, source: `${SOURCE_EAB}, R 4, 3 et 4 ; R 6, 4` };
+  return { points, couches, phiEq, source: `${SOURCE_EAB}, R 4, 3 et 4 ; R 6, 4 ; R 95, 3` };
 }
 
 /**
