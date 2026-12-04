@@ -27,7 +27,7 @@ l'importent.
   façon Culmann (terre-plein quelconque, charges linéiques et en bande, cohésion, adhérence,
   répartition le long du parement) ; charges en bande sur un écran (Boussinesq, coin).
 - **Règles de l'EAB 2014** (`eab.ts`) : poussée minimale des sols cohérents (R 4, φ_equiv,
-  comparaison par couche), choix du diagramme de redistribution selon le type de paroi et les
+  comparaison par couche hors surcharge, surcharge ajoutée avec φ_k selon R 6, 4), choix du diagramme de redistribution selon le type de paroi et les
   appuis (R 5, R 69, R 70 ; formes relevées sur les figures signalées), redistribution à
   résultante égale, enveloppe d'une pression de compactage saisie.
 - **Stabilité générale** (`stabilite.ts`) : Bishop simplifié sur cercles, nappe, bandes de charge,

@@ -223,11 +223,27 @@ describe('pousseeMinimale : EAB R 4, paragraphes 3 et 4', () => {
       methode: 'rankine',
     };
     const r = pousseeMinimale(d, 40 * D);
-    // Classique : e = sv + 10 - 60 >= 0 : nulle jusqu a 50/18 = 2,7778 m, 22 kPa au pied ; E = 22 x 1,2222 / 2 = 13,444.
-    expect(r.couches[0].Eclassique).toBeCloseTo(13.444, 2);
-    // Minimale : 0,217443 x (10 + 82) / 2 x 4 = 40,010.
-    expect(r.couches[0].Eminimale).toBeCloseTo(40.010, 2);
+    // 04/12/2026 : comparaison sans la surcharge (EAB R 4 : poids propre et cohesion ; R 6, 4 : surcharge a part).
+    // Classique : e = sv - 60 >= 0 : nulle jusqu a 60/18 = 3,3333 m, 12 kPa au pied ; E = 12 x 0,6667 / 2 = 4,000.
+    expect(r.couches[0].Eclassique).toBeCloseTo(4.0, 2);
+    // Minimale : 0,217443 x 72 / 2 x 4 = 31,312.
+    expect(r.couches[0].Eminimale).toBeCloseTo(31.312, 2);
     expect(r.couches[0].retenue).toBe('minimale');
+    // Ordonnee au pied : 0,217443 x 72 + q (K = 1 en non drainee).
+    expect(r.points[r.points.length - 1].e).toBeCloseTo(0.217443 * 72 + 10, 3);
+  });
+
+  it('surcharge : comparaison sans elle, puis ajoutee avec K_a(phi_k) (R 6, 4)', () => {
+    // Minimale retenue (c = 20) : au pied, K_a(40°) x 120 + K_a(25°) x 10 = 26,093 + 4,0586.
+    const m = pousseeMinimale({ ...argile(20, 25), q: 10 }, 40 * D);
+    expect(m.couches[0].retenue).toBe('minimale');
+    expect(m.couches[0].Eminimale).toBeCloseTo(78.2795, 3);
+    expect(m.points[m.points.length - 1].e).toBeCloseTo(0.217443 * 120 + 0.405858 * 10, 3);
+    // Classique retenue (c = 2) : en tete, la traction (-2,548) ne compense pas la surcharge : K_a q = 4,0586.
+    const c = pousseeMinimale({ ...argile(2, 25), q: 10 }, 40 * D);
+    expect(c.couches[0].retenue).toBe('classique');
+    expect(c.points[0].e).toBeCloseTo(0.405858 * 10, 3);
+    expect(c.points[c.points.length - 1].e).toBeCloseTo(0.405858 * 130 - 2 * Math.sqrt(0.405858) * 2, 3);
   });
 
   it('leve hors poussee active et sur phi_eq hors bornes', () => {

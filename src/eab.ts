@@ -230,20 +230,24 @@ const aireSegments = (s: Segment[]): number => s.reduce((t, g) => t + ((g.a.e + 
 
 /**
  * Poussee minimale des sols coherents (EAB R 4, paragraphes 3 et 4) : pour chaque couche coherente,
- * la resultante horizontale classique (parametres caracteristiques, tractions ignorees : R 4, 3 a)
- * est comparee a celle obtenue avec l'angle de frottement equivalent phi_eq (40°, ou 45° sur
- * mesures : R 4, 3 b), sans cohesion et avec le meme rapport delta / phi. La plus grande gouverne,
- * couche par couche (R 4, 4 b). Couche sans cohesion : la classique (R 4, 4 a).
- * Couche non drainee : K(phi_eq) x (sigma_v,tot + q), delta nul, comme le moteur des parois.
+ * la resultante horizontale classique du poids propre et de la cohesion (parametres caracteristiques,
+ * tractions ignorees : R 4, 3 a) est comparee a celle obtenue avec l'angle de frottement equivalent
+ * phi_eq (40°, ou 45° sur mesures : R 4, 3 b), sans cohesion et avec le meme rapport delta / phi. La plus
+ * grande gouverne, couche par couche (R 4, 4 b). Couche sans cohesion : la classique (R 4, 4 a).
+ * Surcharge repartie q : hors de la comparaison (R 4 porte sur le poids propre et la cohesion), puis
+ * ajoutee avec le coefficient de phi_k, sans compensation par les tractions (R 6, 4) ; K = 1 en non drainee.
+ * Couche non drainee : K(phi_eq) x sigma_v,tot, delta nul, comme le moteur des parois.
  */
 export function pousseeMinimale(d: DonneesDiagramme, phiEq: number): ResultatMinimale {
   if (d.mode !== 'actif') throw new Error('Poussée minimale : en poussée active seulement.');
   if (!(Number.isFinite(phiEq) && phiEq > 0 && phiEq < Math.PI / 2)) {
     throw new Error("L'angle de frottement équivalent doit être compris entre 0 et 90° (rad).");
   }
-  const classique = diagrammePression(d);
+  const q = d.q ?? 0;
+  const propre: DonneesDiagramme = { ...d, q: 0 };
+  const classique = diagrammePression(propre);
   const equivalent: DonneesDiagramme = {
-    ...d,
+    ...propre,
     couches: d.couches.map((c) => {
       if (c.drainage === 'non_draine') {
         return { nom: c.nom, h: c.h, gamma: c.gamma, gammaSat: c.gammaSat, drainage: 'draine' as const, phi: phiEq, c: 0, delta: 0 };
@@ -253,6 +257,10 @@ export function pousseeMinimale(d: DonneesDiagramme, phiEq: number): ResultatMin
     }),
   };
   const eq = diagrammePression(equivalent);
+  // Surcharge seule, couches drainees : difference de deux diagrammes sans cohesion (lineaires, sans traction).
+  const sansC: DonneesDiagramme = { ...d, couches: d.couches.map((c) => (c.drainage === 'draine' ? { ...c, c: 0 } : c)) };
+  const avecQ = q > 0 ? diagrammePression(sansC) : null;
+  const sansQ = q > 0 ? diagrammePression({ ...sansC, q: 0 }) : null;
   const bornes: [number, number][] = [];
   let z = 0;
   d.couches.forEach((c, i) => {
@@ -260,10 +268,16 @@ export function pousseeMinimale(d: DonneesDiagramme, phiEq: number): ResultatMin
     bornes.push([z, Math.min(z1, d.H)]);
     z = z1;
   });
-  const q = d.q ?? 0;
   const segC = segmentsParCouche(classique.points, bornes, (p) => p.eh);
   const segE = segmentsParCouche(eq.points, bornes, (p) => p.eh);
-  const segU = segmentsParCouche(classique.points, bornes, (p) => p.sv + p.u + q);
+  const segU = segmentsParCouche(classique.points, bornes, (p) => p.sv + p.u);
+  const segQ1 = avecQ ? segmentsParCouche(avecQ.points, bornes, (p) => p.eh) : bornes.map(() => [] as Segment[]);
+  const segQ0 = sansQ ? segmentsParCouche(sansQ.points, bornes, (p) => p.eh) : bornes.map(() => [] as Segment[]);
+  const valeur = (segs: Segment[], zz: number): number => {
+    const g = segs.find((x) => zz >= x.a.z - 1e-12 && zz <= x.b.z + 1e-12);
+    if (g === undefined) return 0;
+    return g.b.z > g.a.z ? g.a.e + ((g.b.e - g.a.e) * (zz - g.a.z)) / (g.b.z - g.a.z) : g.a.e;
+  };
 
   const couches: MinimaleCouche[] = [];
   const points: PointPression[] = [];
@@ -278,13 +292,20 @@ export function pousseeMinimale(d: DonneesDiagramme, phiEq: number): ResultatMin
     const Em = coherente ? aireSegments(segMin) : Ec;
     const retenue = !coherente ? 'sans-objet' : Em > Ec ? 'minimale' : 'classique';
     couches.push({ couche: i, Eclassique: Ec, Eminimale: Em, retenue });
+    const surcharge = (zz: number): number => {
+      if (q === 0) return 0;
+      if (c.drainage === 'non_draine') return q;
+      return valeur(segQ1[i], zz) - valeur(segQ0[i], zz);
+    };
     for (const g of retenue === 'minimale' ? segMin : segC[i]) {
+      const a = { z: g.a.z, e: g.a.e + surcharge(g.a.z) };
+      const b = { z: g.b.z, e: g.b.e + surcharge(g.b.z) };
       const der = points[points.length - 1];
-      if (!der || der.z !== g.a.z || der.e !== g.a.e) points.push(g.a);
-      points.push(g.b);
+      if (!der || der.z !== a.z || der.e !== a.e) points.push(a);
+      points.push(b);
     }
   });
-  return { points, couches, phiEq, source: `${SOURCE_EAB}, R 4, 3 et 4` };
+  return { points, couches, phiEq, source: `${SOURCE_EAB}, R 4, 3 et 4 ; R 6, 4` };
 }
 
 /**
